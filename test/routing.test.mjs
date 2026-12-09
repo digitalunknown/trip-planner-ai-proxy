@@ -90,6 +90,28 @@ test("explicit itinerary language still wins", () => {
   assert.equal(p.deliverable, DELIVERABLES.FULL_ITINERARY);
 });
 
+test("a trip length with interests stays create_trip", () => {
+  const asks = [
+    "5 days in Lisbon, we love food and viewpoints",
+    "3 days in Lisbon, we love viewpoints",
+    "a week in Tokyo for foodies",
+    "weekend in Paris",
+    "5 days in Lisbon, best food and viewpoints",
+    "December 23 – January 1 in Lisbon, best food and viewpoints",
+  ];
+  for (const text of asks) {
+    const p = plan(text);
+    assert.equal(p.deliverable, DELIVERABLES.FULL_ITINERARY, text);
+    assert.equal(p.isRecommendation, false, text);
+  }
+});
+
+test("a picks list with no duration stays recommendations", () => {
+  const p = plan("best street food in Bangkok");
+  assert.equal(p.deliverable, DELIVERABLES.RESTAURANTS);
+  assert.equal(p.isRecommendation, true);
+});
+
 test("restaurant and activity asks route to their own kind", () => {
   assert.equal(
     plan("best restaurants in Mexico City", { mode: "place_finder" }).deliverable,
