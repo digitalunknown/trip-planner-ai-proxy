@@ -15,10 +15,45 @@ import { loadConfig } from "../lib/config.js";
  * - place_finder – Places-tab discovery
  * - create_trip  – draft a new trip (+ optional seed items)
  *
- * Env: GEMINI_API_KEY (required), GEMINI_MODEL (optional, default gemini-3.6-flash)
+ * Env: GEMINI_API_KEY (required), GEMINI_MODEL (optional, default gemini-3.6-flash),
+ *      GEMINI_THINKING_LEVELS_JSON (optional per-mode thinking overrides, see below)
  */
 
 const DEFAULT_MODEL = "gemini-3.6-flash";
+
+// Gemini bills thinking tokens as output, so the thinking level is the biggest cost
+// lever. Small actions get "low"; a full trip keeps "medium" (the 3.6 Flash default).
+// Override per mode with GEMINI_THINKING_LEVELS_JSON, e.g.
+//   {"plan_day":"medium","create_trip":"high"}
+// A mode set to "default" (or "off") sends no thinkingConfig, so Gemini's own
+// per-model default applies. Rollback: set every mode to "default".
+const THINKING_LEVELS = ["minimal", "low", "medium", "high", "xhigh"];
+const DEFAULT_THINKING_LEVELS = {
+  plan_day: "low",
+  place_finder: "low",
+  recommendations: "low",
+  create_trip: "medium",
+};
+
+/**
+ * Thinking level for `mode`, or null to leave the model default in place.
+ * thinkingLevel only exists on Gemini 3+/4 models; older ones (e.g. 2.5, which uses
+ * thinkingBudget) would 400, so a GEMINI_MODEL override to one of those sends nothing.
+ */
+function resolveThinkingLevel(mode, model, env = process.env) {
+  if (!/^gemini-(3|4)/.test(model)) return null;
+  let overrides = {};
+  try {
+    const parsed = JSON.parse(env.GEMINI_THINKING_LEVELS_JSON || "{}");
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) overrides = parsed;
+  } catch {
+    // Malformed JSON: ignore it and use the code defaults.
+  }
+  const raw = String(overrides[mode] ?? DEFAULT_THINKING_LEVELS[mode] ?? "")
+    .trim()
+    .toLowerCase();
+  return THINKING_LEVELS.includes(raw) ? raw : null;
+}
 
 const PLAN_DAY_KINDS = ["activity", "reminder", "checklist", "flight"];
 const PLAN_DAY_INTENTS = [
@@ -2165,6 +2200,7 @@ export const __testables = {
   buildRecommendationSchema,
   buildPlanDaySchema,
   buildCreateTripSchema,
+  resolveThinkingLevel,
 };
 
 export default async function handler(req, res) {
@@ -2518,6 +2554,7 @@ export default async function handler(req, res) {
             ? 0.7
             : 0.5;
       const schema = options.responseSchema || responseSchema;
+      const thinkingLevel = resolveThinkingLevel(resolvedMode, model);
       const geminiRes = await fetch(url.toString(), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -2537,6 +2574,7 @@ export default async function handler(req, res) {
               resolvedMode === "create_trip" ? 32768 : 8192,
             responseMimeType: "application/json",
             responseSchema: schema,
+            ...(thinkingLevel ? { thinkingConfig: { thinkingLevel } } : {}),
           },
         }),
       });
