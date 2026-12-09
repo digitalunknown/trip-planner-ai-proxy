@@ -1034,6 +1034,58 @@ function wantsFullItinerary(text) {
 }
 
 /**
+ * A trip length or calendar span: "5 days", "a week", "weekend in Paris",
+ * "December 23 – January 1". A bare holiday ("Labor Day weekend", "this long
+ * weekend") only says when, and is not a request to schedule the stay.
+ */
+function hasTripSpan(text) {
+  const raw = safeString(text);
+  if (!raw) return false;
+  if (/\b(?:\d{1,2}|few|couple(?:\s+of)?)\s*-?\s*days?\b/i.test(raw)) return true;
+  // "week" is a whole word, so "weekend" does not match.
+  if (/\b(?:a|an|one|\d{1,2})\s+weeks?\b/i.test(raw)) return true;
+  if (/\bweeks?\s+in\b/i.test(raw)) return true;
+  if (/\bweekend\s+in\b/i.test(raw)) return true;
+  if (/\bfor\s+(?:a|the)\s+weekend\b/i.test(raw)) return true;
+  return extractTripDateRangeFromText(raw) != null;
+}
+
+/**
+ * Itinerary wording. "day" by itself is left out so "Labor Day" is not a plan.
+ */
+function hasItineraryCue(text) {
+  const raw = safeString(text);
+  if (!raw) return false;
+  return (
+    /\bitinerar(?:y|ies)\b/i.test(raw) ||
+    /\bday[-\s]by[-\s]day\b/i.test(raw) ||
+    /\b(?:plan|schedule)\b/i.test(raw) ||
+    /\btrips?\b/i.test(raw)
+  );
+}
+
+/**
+ * Verbs that ask to be shown one kind of place. "best" / "cool" / "top" are
+ * not here — inside a stated trip they are preferences ("5 days, best food
+ * and viewpoints"), not a request to switch to a picks list.
+ */
+function hasExplicitKindVerb(text) {
+  const raw = safeString(text);
+  if (!raw) return false;
+  return [
+    /\b(?:find|show|suggest|recommend)\b/i,
+    /\blist\s+(?:me\b|some\b|\d+|the\s+(?:best|top)\b)/i,
+    /\bgive\s+me\b/i,
+    /\bwhat\s+(?:are|is)\b/i,
+    /\bwhere\s+(?:can|should|to|are)\b/i,
+    /\bwhich\b/i,
+    /\bany\s+(?:good|great|nice|cool)\b/i,
+    /\blooking\s+for\b/i,
+    /\b(?:ideas?|options?|recommendations?|suggestions?)\s+(?:for|near|around|in)\b/i,
+  ].some((re) => re.test(raw));
+}
+
+/**
  * "find / show / suggest / where can I…" — the user is asking to be shown
  * options. Combined with a named kind this outranks any mention of a trip,
  * so "find hotels for my 5 day trip to LA" returns hotels, not an itinerary.
@@ -1070,7 +1122,7 @@ function detectDeliverable(text) {
     ],
     [
       DELIVERABLES.RESTAURANTS,
-      /\b(?:restaurants?|food|eats?|dining|dinner|lunch|brunch|breakfast|cafes?|coffee\s+shops?|bars?|breweries|places?\s+to\s+eat|where\s+to\s+eat)\b/i,
+      /\b(?:restaurants?|food(?:ie|ies)?|eats?|dining|dinner|lunch|brunch|breakfast|cafes?|coffee\s+shops?|bars?|breweries|places?\s+to\s+eat|where\s+to\s+eat)\b/i,
     ],
     [
       DELIVERABLES.DESTINATIONS,
@@ -1078,7 +1130,7 @@ function detectDeliverable(text) {
     ],
     [
       DELIVERABLES.ACTIVITIES,
-      /\b(?:activities|things?\s+to\s+do|attractions?|sights?|sightseeing|museums?|hikes?|hiking|trails?|beaches?|parks?|experiences?|excursions?)\b/i,
+      /\b(?:activities|things?\s+to\s+do|attractions?|sights?|sightseeing|museums?|hikes?|hiking|trails?|beaches?|parks?|experiences?|excursions?|viewpoints?)\b/i,
     ],
   ];
 
@@ -1123,18 +1175,31 @@ function resolveAskPlan({ mode, text, tripContext, origin }) {
     geoScope = "named_destination";
   }
 
-  // Asking to be *shown* a named kind of thing beats a passing mention of a
-  // trip, and a radius search is always discovery. Otherwise an explicit
-  // "plan my trip" wins, and a duration alone never implies an itinerary.
+  // create_trip stays an itinerary when the client asked for one: a trip
+  // length, a date range, or itinerary words. Interests ("food", "viewpoints")
+  // and taste words ("best", "cool") are preferences inside that plan.
+  // Re-route only for a real picks list with no length and no dates
+  // ("best street food in Bangkok"), or an explicit "find/show me hotels"
+  // even when a trip is mentioned. A search around the user stays discovery.
+  const tripSpan = hasTripSpan(raw);
+  const keepCreateTrip =
+    mode === "create_trip" &&
+    geoScope !== "origin_radius" &&
+    (tripSpan || hasItineraryCue(raw) || declaredIntent === "full_itinerary") &&
+    !hasExplicitKindVerb(raw);
+
   const topicWins =
     Boolean(detected) &&
     declaredIntent !== "full_itinerary" &&
+    !keepCreateTrip &&
     (hasDiscoveryVerb(raw) || geoScope === "origin_radius");
 
+  const itineraryAsk = explicitItinerary || (mode === "create_trip" && tripSpan);
+
   let deliverable;
-  if (explicitItinerary && !topicWins) {
+  if (itineraryAsk && !topicWins) {
     deliverable = DELIVERABLES.FULL_ITINERARY;
-  } else if (detected) {
+  } else if (detected && (mode !== "create_trip" || topicWins)) {
     deliverable = detected;
   } else if (mode === "place_finder") {
     deliverable = DELIVERABLES.MIXED_PLACES;

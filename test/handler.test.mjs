@@ -212,6 +212,79 @@ test("a named multi-day trip still gets a full itinerary", async () => {
   assert.match(calls[0].systemInstruction.parts[0].text, /You draft a NEW trip/);
 });
 
+test("interests inside a stated trip length stay on the itinerary prompt", async () => {
+  const calls = stubGemini({
+    intent: "full_itinerary",
+    clarificationNeeded: false,
+    clarificationPrompt: "",
+    trip: {
+      ...TRIP_SHELL,
+      name: "Lisbon",
+      destination: "Lisbon, Portugal",
+      unscheduledDaysCount: 5,
+    },
+    items: Array.from({ length: 9 }, (_, i) => ({
+      ...place(`Lisbon Stop ${i + 1}`, 38.72, -9.14, i === 0 ? "restaurant" : "viewpoint"),
+      kind: "activity",
+      dayIndex: i % 5,
+      dayLabel: `Day ${(i % 5) + 1}`,
+      startTime: "10:00",
+      endTime: "12:00",
+    })),
+  });
+
+  const res = makeRes();
+  await handler(
+    {
+      method: "POST",
+      body: {
+        mode: "create_trip",
+        text: "5 days in Lisbon, we love food and viewpoints",
+      },
+    },
+    res
+  );
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.payload.routing.resolvedMode, "create_trip");
+  assert.equal(res.payload.routing.isRecommendation, false);
+  assert.equal(res.payload.routing.deliverable, "full_itinerary");
+  const system = calls[0].systemInstruction.parts[0].text;
+  assert.match(system, /You draft a NEW trip/);
+  assert.doesNotMatch(system, /DISCOVERY ask/);
+});
+
+test("a picks list with no duration uses the recommendations prompt", async () => {
+  const calls = stubGemini({
+    intent: "restaurant_recommendations",
+    clarificationNeeded: false,
+    clarificationPrompt: "",
+    trip: TRIP_SHELL,
+    items: Array.from({ length: 8 }, (_, i) =>
+      place(`Bangkok Bite ${i + 1}`, 13.75, 100.5, "restaurant")
+    ),
+  });
+
+  const res = makeRes();
+  await handler(
+    {
+      method: "POST",
+      body: { mode: "create_trip", text: "best street food in Bangkok" },
+    },
+    res
+  );
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.payload.routing.resolvedMode, "recommendations");
+  assert.equal(res.payload.routing.deliverable, "restaurants");
+  assert.equal(calls[0].systemInstruction.parts[0].text.includes("DISCOVERY ask"), true);
+  for (const item of res.payload.items) {
+    assert.equal(item.kind, "place");
+    assert.equal(item.dayIndex, null);
+    assert.equal(item.startTime, null);
+  }
+});
+
 test("accommodations around a named place return only stays", async () => {
   const calls = stubGemini({
     intent: "stay_recommendations",
