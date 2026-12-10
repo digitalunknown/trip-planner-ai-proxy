@@ -800,7 +800,7 @@ ${HUMAN_DAY_RULES}
 ## Day spreading (HARD — full_itinerary and any multi-day ask)
 - unscheduledDaysCount (or date span) is the trip length D. Honor D even when D is 6, 8, 10, or more — never shrink the trip to 5 days.
 - Every day-scoped activity/meal MUST set dayIndex (0…D-1) AND dayLabel ("Day 1"…"Day D").
-- Spread venue activities across the stay. For long trips, one highlight on most days beats stuffing Day 1.
+- Spread venue activities across the stay. For trips of 10 or more days, one or two highlights on most days beats stuffing Day 1.
 - NEVER dump the whole itinerary on dayIndex 0 / "Day 1" when D ≥ 2.
 - Hotel / packing checklist / prep reminders may stay on dayIndex 0; sightseeing and meals must not.
 - Example: a 5-day trip should include Day 1…Day 5 labels; an 8-day trip should still be 8 days on the trip object.
@@ -1898,10 +1898,21 @@ function buildCreateTripSlotList(days, destination) {
   );
   for (let d = 0; d < n; d++) {
     const label = `Day ${d + 1}`;
-    const category = kinds[d % kinds.length];
-    lines.push(
-      `${i++}. kind=activity category=${category} dayIndex=${d} dayLabel="${label}" — one real ${category} with startTime/endTime HH:mm`
-    );
+    if (n <= 5) {
+      // A short-trip refill used to ask for one venue a day, which recreated
+      // the thin itinerary the prompt now forbids.
+      lines.push(
+        `${i++}. kind=activity category=cafe dayIndex=${d} dayLabel="${label}" — morning stop with startTime/endTime HH:mm`,
+        `${i++}. kind=activity category=restaurant dayIndex=${d} dayLabel="${label}" — lunch with startTime/endTime HH:mm`,
+        `${i++}. kind=activity category=attraction dayIndex=${d} dayLabel="${label}" — afternoon stop with startTime/endTime HH:mm`,
+        `${i++}. kind=activity category=restaurant dayIndex=${d} dayLabel="${label}" — dinner with startTime/endTime HH:mm`
+      );
+    } else {
+      const category = kinds[d % kinds.length];
+      lines.push(
+        `${i++}. kind=activity category=${category} dayIndex=${d} dayLabel="${label}" — one real ${category} with startTime/endTime HH:mm`
+      );
+    }
   }
   lines.push(
     `${i++}. kind=checklist dayIndex=0 dayLabel="Day 1" — packing list with 6 short lines in checklistItemsText`
@@ -1922,6 +1933,16 @@ function createTripVenueCount(items) {
   ).length;
 }
 
+function createTripHasHotel(items) {
+  if (!Array.isArray(items)) return false;
+  return items.some(
+    (item) =>
+      item &&
+      safeString(item.kind).toLowerCase() === "activity" &&
+      safeString(item.category).toLowerCase() === "hotel"
+  );
+}
+
 function isCreateTripUnderDelivered(trip, items, text, truncated) {
   const draftTrip = trip && typeof trip === "object" ? trip : {};
   const minItems = minCreateTripItemCount(draftTrip, text);
@@ -1934,7 +1955,8 @@ function isCreateTripUnderDelivered(trip, items, text, truncated) {
   return (
     truncated ||
     itemCount < minItems ||
-    venueCount < Math.max(4, Math.min(days, 8))
+    venueCount < Math.max(4, Math.min(days, 8)) ||
+    !createTripHasHotel(items)
   );
 }
 
@@ -2649,6 +2671,7 @@ export default async function handler(req, res) {
               mode: resolvedMode,
               thinkingLevel,
               callBudgetMs: callBudget,
+              latencyMs: Date.now() - callStartedAt,
               elapsedMs: Date.now() - startedAt,
             })
           );
@@ -2666,6 +2689,8 @@ export default async function handler(req, res) {
             event: "gemini_http_error",
             mode: resolvedMode,
             status: geminiRes.status,
+            thinkingLevel,
+            latencyMs: Date.now() - callStartedAt,
             upstream: String(upstreamText).slice(0, 900),
           })
         );

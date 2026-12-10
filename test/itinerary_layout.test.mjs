@@ -127,6 +127,68 @@ test("a dinner written with a morning clock gets the AM/PM slip fixed", () => {
   const [dinner] = layoutItinerary([stop("Dinner at Cervejaria Ramiro", 0, "08:00", "09:30", "restaurant", "Seafood dinner")]);
   assert.equal(dinner.startTime, "20:00");
   assert.equal(dinner.endTime, "21:30");
+  const [fado] = layoutItinerary([stop("Casa de Fado", 0, "08:00", "09:30", "restaurant", "Fado dinner")]);
+  assert.equal(fado.startTime, "20:00");
+  assert.equal(fado.endTime, "21:30");
+});
+
+test("morning museums and sunset viewpoints keep the clock they were given", () => {
+  const items = layoutItinerary([
+    stop("Museu do Fado", 0, "09:30", "11:00", "museum", "Fado history"),
+    stop("Tile Museum", 0, "11:15", "12:30", "museum", "Book dinner nearby after"),
+    stop("Miradouro da Graça", 0, "16:30", "17:15", "viewpoint", "First stop in Alfama for sunset"),
+    stop("Dinner in Alfama", 0, "19:30", "21:00", "restaurant", "Fado dinner"),
+  ]);
+  assert.deepEqual(
+    items.map((i) => [i.title, i.startTime, i.endTime]),
+    [
+      ["Museu do Fado", "09:30", "11:00"],
+      ["Tile Museum", "11:15", "12:30"],
+      ["Miradouro da Graça", "16:30", "17:15"],
+      ["Dinner in Alfama", "19:30", "21:00"],
+    ]
+  );
+});
+
+test("an untimed start-your-day stop listed after dinner still opens the morning", () => {
+  const items = layoutItinerary([
+    stop("Dinner", 0, "19:00", "20:30", "restaurant"),
+    stop("Specialty coffee", 0, null, null, "cafe", "Start your day with specialty coffee"),
+    stop("Museum", 0, "10:30", "12:30", "museum"),
+  ]);
+  assert.deepEqual(
+    items.map((i) => [i.title, i.startTime]),
+    [
+      ["Specialty coffee", "09:00"],
+      ["Museum", "10:30"],
+      ["Dinner", "19:00"],
+    ]
+  );
+});
+
+test("an untimed dinner is not parked at 09:00", () => {
+  const [dinner] = layoutItinerary([
+    stop("Dinner in Bairro Alto", 0, null, null, "restaurant", "Seafood dinner"),
+  ]);
+  assert.equal(dinner.startTime, "18:30");
+});
+
+test("a day pushed past midnight still has no overlapping clocks", () => {
+  const items = layoutItinerary(
+    Array.from({ length: 8 }, (_, i) => stop(`Stop ${i}`, 0, "09:00", "12:00", "museum"))
+  );
+  for (let i = 1; i < items.length; i++) {
+    assert.ok(
+      minutes(items[i].startTime) >= minutes(items[i - 1].endTime),
+      `${items[i - 1].title} ${items[i - 1].endTime} overlaps ${items[i].title} ${items[i].startTime}`
+    );
+    assert.notEqual(
+      `${items[i].startTime}-${items[i].endTime}`,
+      `${items[i - 1].startTime}-${items[i - 1].endTime}`
+    );
+  }
+  assert.equal(items[0].startTime, "09:00", "stops that already fit stay put");
+  assert.ok(minutes(items[items.length - 1].endTime) <= 23 * 60 + 59);
 });
 
 test("overlapping stops are pushed later and every day is ordered", () => {
@@ -230,6 +292,42 @@ test("plan_day options lists keep the model's order and null times", async () =>
     ["Hotel A", "Hotel B", "Hotel C", "Hotel D", "Hotel E", "Hotel F", "Hotel G", "Hotel H"]
   );
   assert.ok(res.payload.items.every((i) => i.startTime == null));
+});
+
+test("a short-trip refill asks for a full day, not one highlight", async () => {
+  const calls = stubGemini([
+    {
+      intent: "full_itinerary",
+      clarificationNeeded: false,
+      clarificationPrompt: "",
+      alternatives: [],
+      trip: {
+        name: "Lisbon",
+        destination: "Lisbon, Portugal",
+        isDatesSet: false,
+        startDate: null,
+        endDate: null,
+        unscheduledDaysCount: 3,
+        summary: "",
+        confidence: 0.9,
+      },
+      // QA shape: enough items to clear the schema floor, but no hotel.
+      items: Array.from({ length: 8 }, (_, i) =>
+        stop(`Viewpoint ${i + 1}`, i % 3, "17:00", "19:30", "viewpoint")
+      ),
+    },
+  ]);
+  await handler(
+    { method: "POST", body: { mode: "create_trip", text: "3 days in Lisbon, we love viewpoints" } },
+    makeRes()
+  );
+  assert.ok(calls.length >= 2, "a hotel-only draft is refilled");
+  const retry = JSON.parse(calls[1].contents[0].parts[0].text);
+  assert.match(retry.text, /real hotel/);
+  assert.match(retry.text, /morning stop/);
+  assert.match(retry.text, /— lunch/);
+  assert.match(retry.text, /— dinner/);
+  assert.doesNotMatch(retry.text, /one real cafe/);
 });
 
 test("a Gemini call that hangs returns 504 instead of holding the app's loader", async (t) => {
