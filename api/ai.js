@@ -15,6 +15,14 @@ import {
   repairTripDates,
   minStopsPerDay,
 } from "../lib/tripIntent.js";
+import {
+  CHUNK_MIN_DAYS,
+  buildCompactCreateTripSchema,
+  buildSkeletonSystemPrompt,
+  buildDayChunkSystemPrompt,
+  runChunkedCreateTrip,
+  fillDays,
+} from "../lib/createTripPipeline.js";
 /**
  * TripStacks AI backend — POST /api/ai
  *
@@ -30,7 +38,7 @@ import {
 const DEFAULT_MODEL = "gemini-3.6-flash";
 
 // Gemini bills thinking tokens as output, so the thinking level is the biggest cost
-// lever. Small actions get "low"; a full trip keeps "medium" (the 3.6 Flash default).
+// lever. Small actions and full trips get "low" (a trip was "medium" until Dec 2026).
 // Override per mode with GEMINI_THINKING_LEVELS_JSON, e.g.
 //   {"plan_day":"medium","create_trip":"high"}
 // A mode set to "default" (or "off") sends no thinkingConfig, so Gemini's own
@@ -40,7 +48,10 @@ const DEFAULT_THINKING_LEVELS = {
   plan_day: "low",
   place_finder: "low",
   recommendations: "low",
-  create_trip: "medium",
+  // Measured Dec 10 2026: medium thinking spent 1.9–3.1k tokens (~8–12 s) before
+  // a single item was written. The schema and prompt already carry the structure,
+  // so a full trip drops to "low"; per-call overrides still win (see below).
+  create_trip: "low",
 };
 
 /**
@@ -2121,6 +2132,12 @@ function sanitizeItem(item, mode) {
     clean.travelTimeFromOrigin = safeString(item.travelTimeFromOrigin);
   }
 
+  // The compact create_trip schema omits constant fields; restore what the app reads.
+  if (mode === "create_trip") {
+    if (clean.dayIndex != null && !clean.dayLabel) clean.dayLabel = `Day ${clean.dayIndex + 1}`;
+    if (typeof item.confidence !== "number") clean.confidence = 0.8;
+  }
+
   // Venue-like activities should keep a category for UI sectioning.
   if (
     (mode === "create_trip" || mode === "plan_day") &&
@@ -2535,7 +2552,7 @@ export default async function handler(req, res) {
       : mode === "place_finder"
         ? buildPlaceFinderSchema(placeFinderMinItems)
         : mode === "create_trip"
-          ? buildCreateTripSchema(createTripMinItems)
+          ? buildCompactCreateTripSchema(createTripMinItems)
           : buildPlanDaySchema(planDayMinItems);
 
     const outputRequirements = usesRecommendationPrompt
@@ -2671,7 +2688,10 @@ export default async function handler(req, res) {
             ? 0.7
             : 0.5;
       const schema = options.responseSchema || responseSchema;
-      const thinkingLevel = resolveThinkingLevel(resolvedMode, model);
+      const thinkingLevel =
+        options.thinkingLevel && /^gemini-(3|4)/.test(model)
+          ? options.thinkingLevel
+          : resolveThinkingLevel(resolvedMode, model);
       const callBudget = Math.min(GEMINI_CALL_TIMEOUT_MS, remainingMs());
       if (callBudget < 5_000) {
         return { ok: false, status: 504, error: "AI request timed out", timedOut: true };
@@ -2685,7 +2705,7 @@ export default async function handler(req, res) {
         signal: AbortSignal.timeout(callBudget),
         body: JSON.stringify({
           systemInstruction: {
-            parts: [{ text: systemInstruction }],
+            parts: [{ text: options.systemInstruction || systemInstruction }],
           },
           contents: [
             {
@@ -2696,7 +2716,8 @@ export default async function handler(req, res) {
           generationConfig: {
             temperature,
             maxOutputTokens:
-              resolvedMode === "create_trip" ? 32768 : 8192,
+              options.maxOutputTokens ||
+              (resolvedMode === "create_trip" ? 16384 : 8192),
             responseMimeType: "application/json",
             responseSchema: schema,
             ...(thinkingLevel ? { thinkingConfig: { thinkingLevel } } : {}),
@@ -2760,6 +2781,7 @@ export default async function handler(req, res) {
         JSON.stringify({
           event: "gemini_create_trip_attempt",
           mode,
+          label: options.label ?? "single",
           finishReason,
           blockReason,
           ok: Boolean(parsed && typeof parsed === "object"),
@@ -2817,7 +2839,50 @@ export default async function handler(req, res) {
       return { ok: true, result: parsed, finishReason, usage: geminiJSON?.usageMetadata || null };
     }
 
-    let firstCall = await callGemini(userMessage);
+    // Long trips: skeleton + parallel day chunks (lib/createTripPipeline.js). Short
+    // trips and any chunked failure use the single compact call below.
+    const stopsGuide = stopsPerDayGuide(tripIntent?.days ?? 0, tripIntent?.pace);
+    const chunkSystem = buildDayChunkSystemPrompt({
+      humanDayRules: HUMAN_DAY_RULES,
+      categories: PLACE_FINDER_CATEGORIES,
+    });
+    let firstCall = null;
+    const chunkDayCount =
+      mode === "create_trip" && !usesRecommendationPrompt ? tripIntent?.days ?? null : null;
+    if (chunkDayCount && chunkDayCount >= CHUNK_MIN_DAYS && chunkDayCount <= 30) {
+      try {
+        const namedStay = extractNamedStay(rawUserText);
+        const chunkBase = {
+          ...userMessage,
+          text:
+            `${askText}\n\nThis is a ${chunkDayCount}-day trip (exactly ${chunkDayCount} days). ` +
+            (extractedDates
+              ? `HARD DATES: isDatesSet=true, startDate="${extractedDates.startDate}", endDate="${extractedDates.endDate}", unscheduledDaysCount=0.`
+              : `Today is ${toISODateOnly(referenceDate)}. isDatesSet=false, unscheduledDaysCount=${chunkDayCount}.`) +
+            (namedStay ? ` USER-SPECIFIED STAY (HARD): the hotel is exactly "${namedStay}".` : "") +
+            (tripIntent?.travelers ? ` Travelers: ${tripIntent.travelers}.` : "") +
+            (tripIntent?.pace !== "balanced" ? ` Pace: ${tripIntent.pace}.` : ""),
+        };
+        const chunked = await runChunkedCreateTrip({
+          callGemini,
+          userMessage: chunkBase,
+          intents: CREATE_TRIP_INTENTS,
+          dayCount: chunkDayCount,
+          pace: tripIntent?.pace,
+          travelers: tripIntent?.travelers,
+          stopsGuide,
+          skeletonSystem: buildSkeletonSystemPrompt({ dayCount: chunkDayCount }),
+          chunkSystem,
+          ask: askText,
+          hasBudget: () => remainingMs() >= 12_000,
+          log: (e) => console.log(JSON.stringify(e)),
+        });
+        if (chunked.ok) firstCall = chunked;
+      } catch (err) {
+        console.error(JSON.stringify({ event: "chunked_create_trip_error", error: String(err?.message || err) }));
+      }
+    }
+    if (!firstCall) firstCall = await callGemini(userMessage);
     // Gemini rejects oversized structured schemas with HTTP 400 in under a second
     // (surfaces as an error toast on 6+ day create_trip prompts). Retry without minItems.
     // Gemini rejects this object schema outright once `required` and `minItems`
@@ -3204,9 +3269,42 @@ export default async function handler(req, res) {
           )
         : [];
       cleanedItems = applyNamedStayToItems(cleanedItems, extractNamedStay(rawUserText), trip);
-      const validation = tripIntent
+      let validation = tripIntent
         ? validateAgainstIntent(cleanedItems, tripIntent, dayCount)
         : null;
+      // Repair: generate only the days that came back empty, in parallel, rather than
+      // re-running the whole trip.
+      if (validation && validation.emptyDays.length > 0 && remainingMs() >= 12_000) {
+        try {
+          const hotelTitle = cleanedItems.find(
+            (i) => i.kind === "activity" && safeString(i.category).toLowerCase() === "hotel"
+          )?.title;
+          const filled = await fillDays({
+            callGemini,
+            userMessage: { ...userMessage, text: askText },
+            trip,
+            hotelTitle,
+            emptyDays: validation.emptyDays,
+            dayCount,
+            stopsGuide,
+            pace: tripIntent.pace,
+            travelers: tripIntent.travelers,
+            chunkSystem,
+            ask: askText,
+            avoidTitles: cleanedItems.map((i) => i.title),
+          });
+          const extra = filled.map((item) => sanitizeItem(item, "create_trip")).filter(Boolean);
+          console.log(
+            JSON.stringify({ event: "empty_days_filled", emptyDays: validation.emptyDays, added: extra.length })
+          );
+          if (extra.length) {
+            cleanedItems = [...cleanedItems, ...extra];
+            validation = validateAgainstIntent(cleanedItems, tripIntent, dayCount);
+          }
+        } catch (err) {
+          console.error(JSON.stringify({ event: "fill_days_error", error: String(err?.message || err) }));
+        }
+      }
       if (validation && !validation.ok) {
         console.warn(
           JSON.stringify({ event: "intent_validation_failed", dayCount, issues: validation.issues })
