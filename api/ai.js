@@ -8,6 +8,13 @@ import {
 } from "../lib/auth.js";
 import { loadConfig } from "../lib/config.js";
 import { layoutItinerary, countUntimedStops } from "../lib/itineraryLayout.js";
+import {
+  extractTripIntent,
+  inferDays,
+  validateAgainstIntent,
+  repairTripDates,
+  minStopsPerDay,
+} from "../lib/tripIntent.js";
 /**
  * TripStacks AI backend — POST /api/ai
  *
@@ -783,15 +790,16 @@ Fill the stay for the trip length (use dates or unscheduledDaysCount; default 3�
 The items array IS the day-by-day plan the user will see as Day 1, Day 2, … — every day must stand on its own as a day someone could actually follow.
 Density by trip length D:
 - D ≤ 5: a FULL day on every dayIndex — a morning stop, lunch, 1–2 afternoon stops, and dinner (4–6 timed stops per day).
-- D 6–9: 2–3 timed stops per day (one meal + one or two highlights).
-- D ≥ 10: 1–2 timed stops per day; keep notes very short so everything fits.
+- D 6–9: 3–4 timed stops per day (a morning stop, lunch, an afternoon highlight, dinner).
+- D ≥ 10: 3 timed stops per day (lunch, one highlight, dinner — add a morning stop when it fits); keep notes very short.
+- The trip length D is EXACT. "10 days" means dayIndex 0…9 all filled, never 9 or 11. Plan Trip is ALWAYS a day-by-day itinerary, never a list of picks.
 Always:
 - 1 primary hotel (or 1 per city if multi-city) — dayIndex 0, dayLabel "Day 1"
 - Vary cuisine and neighborhood across meals; no two meals at the same place
 - 1 flight item if flights are implied; else skip
 - 1 solid packing checklist (8–12 lines in checklistItemsText) — dayIndex 0
 - 2–4 reminders (visa/passport, reservations, transit passes, etc.) — dayIndex 0
-Never stop at 1–3 filler highlights. On long trips (10+ days) keep it to 1–2 stops a day so the items array still fits in one response.
+Never stop at 1–3 filler highlights. On long trips keep notes very short so the items array still fits in one response, but every day still gets its own timed stops.
 HARD FLOOR: items.length must be ≥ 8 for any 2+ day trip (hotel + checklist + reminders + real venue highlights). A single hotel is NEVER a valid full_itinerary.
 CRITICAL timing: every venue activity (meals + attractions) MUST set both startTime and endTime as HH:mm, sequenced morning→night on that day with no overlaps. Hotel / checklist / reminder items may leave times null.
 Keep notes to one short sentence so the full items array fits in one response.
@@ -1114,6 +1122,9 @@ function hasTripSpan(text) {
   const raw = safeString(text);
   if (!raw) return false;
   if (/\b(?:\d{1,2}|few|couple(?:\s+of)?)\s*-?\s*days?\b/i.test(raw)) return true;
+  // "ten days", "10 nights", "two weeks", "a fortnight" (see lib/tripIntent.js).
+  if (["digits", "words", "nights"].includes(inferDays(raw).source)) return true;
+  if (/\bfortnight\b|\b(?:two|three|four|five|six|\d{1,2})\s+weeks?\b/i.test(raw)) return true;
   // "week" is a whole word, so "weekend" does not match.
   if (/\b(?:a|an|one|\d{1,2})\s+weeks?\b/i.test(raw)) return true;
   if (/\bweeks?\s+in\b/i.test(raw)) return true;
@@ -1221,7 +1232,7 @@ function detectDeliverable(text) {
  * 1. geoScope — is a destination named, or is this a search around a point?
  * 2. deliverable — a full itinerary, or just one kind of recommendation?
  */
-function resolveAskPlan({ mode, text, tripContext, origin }) {
+function resolveAskPlan({ mode, text, tripContext, origin, requireItinerary = false }) {
   const raw = safeString(text);
   const radius = parseTravelRadius(raw);
   // Internal refill prompts state their intent outright ("Intent=full_itinerary").
@@ -1279,6 +1290,18 @@ function resolveAskPlan({ mode, text, tripContext, origin }) {
     deliverable = DELIVERABLES.FULL_ITINERARY;
   } else {
     deliverable = null;
+  }
+
+  // Plan Trip always means a day-by-day itinerary. The client says so with
+  // requireItinerary; "where should we go for the holidays, 10 days" then picks
+  // ONE destination instead of returning a list of destinations. A search
+  // around the user's own location stays discovery (it has no destination to plan).
+  if (
+    mode === "create_trip" &&
+    requireItinerary &&
+    geoScope !== "origin_radius"
+  ) {
+    deliverable = DELIVERABLES.FULL_ITINERARY;
   }
 
   // Searching around a point with no named destination is discovery, not a trip.
@@ -1516,38 +1539,30 @@ function parseDayIndexFromLabel(label) {
   return Number.isInteger(n) && n >= 1 ? n - 1 : null;
 }
 
-/** Infer trip length from user text like "5 day trip" / "weekend". */
+/**
+ * Infer trip length from user text: "5 day trip", "ten days", "10 nights",
+ * "2 weeks", "a fortnight", "weekend". See lib/tripIntent.js.
+ */
 function inferTripDayCountFromText(text) {
-  const raw = safeString(text);
-  if (!raw) return null;
-  const patterns = [
-    /\b(\d{1,2})\s*-?\s*days?\b/i,
-    /\b(\d{1,2})\s+day\s+trip\b/i,
-    /\bplan\s+a\s+(\d{1,2})\s+day\b/i,
-    /\bfor\s+(\d{1,2})\s+days?\b/i,
-  ];
-  for (const re of patterns) {
-    const m = raw.match(re);
-    if (m) {
-      const n = parseInt(m[1], 10);
-      if (n >= 1 && n <= 30) return n;
-    }
-  }
-  if (/\bweekend\b/i.test(raw)) return 3;
-  if (/\bweek\b/i.test(raw) && !/\bweekend\b/i.test(raw)) return 7;
-  return null;
+  return inferDays(safeString(text)).days;
 }
 
-/** How many timed stops each day should get, by trip length. */
-function stopsPerDayGuide(days) {
+/**
+ * How many timed stops each day should get, by trip length. Every length is a
+ * real day-by-day plan: long trips get fewer stops, never a one-highlight day.
+ */
+function stopsPerDayGuide(days, pace = "balanced") {
   const d = Number(days) || 0;
+  if (pace === "relaxed") {
+    return "an easy day on every dayIndex: one morning or midday sight, lunch and dinner (3 timed stops per day, long gaps between them)";
+  }
   if (d <= 5) return "a full day on every dayIndex: a morning stop, lunch, 1–2 afternoon stops and dinner (4–6 timed stops per day)";
-  if (d <= 9) return "2–3 timed stops on every dayIndex (one meal plus one or two highlights)";
-  return "1–2 timed stops on most dayIndexes (keep notes very short)";
+  if (d <= 9) return "3–4 timed stops on every dayIndex (a morning stop, lunch, an afternoon highlight and dinner)";
+  return "3 timed stops on every dayIndex (lunch, one highlight, dinner; add a morning stop when it fits). Keep notes very short";
 }
 
 /** Append hard day-count + spread + item-count requirements for create_trip. */
-function enforceCreateTripDays(text, referenceDate = new Date(), extractedDates = null) {
+function enforceCreateTripDays(text, referenceDate = new Date(), extractedDates = null, intent = null) {
   const raw = safeString(text).trim();
   if (!raw) return raw;
   const todayISO = toISODateOnly(referenceDate);
@@ -1585,12 +1600,17 @@ function enforceCreateTripDays(text, referenceDate = new Date(), extractedDates 
   return (
     `${raw}\n\n` +
     datesLine +
-    ` This is a ${days}-day trip. Intent = full_itinerary. ` +
+    ` This is a ${days}-day trip (EXACTLY ${days} days: dayIndex 0 to ${days - 1}, no more, no fewer). Intent = full_itinerary. ` +
+    (extractedDates?.assumed
+      ? `The user named ${extractedDates.holiday || "a holiday"} but no dates, so these dates are assumed. `
+      : "") +
+    (intent?.travelers ? `Travelers: ${intent.travelers}. ` : "") +
+    (intent?.pace && intent.pace !== "balanced" ? `Pace: ${intent.pace}. ` : "") +
     (extractedDates
       ? ""
       : `Set trip.isDatesSet=true with YYYY-MM-DD dates when the user gave calendar dates; otherwise unscheduledDaysCount=${days}. `) +
     stayLine +
-    ` Return AT LEAST ${minItems} items: 1 hotel, ${stopsPerDayGuide(days)} for dayIndex 0 to ${days - 1}, ` +
+    ` Return AT LEAST ${minItems} items: 1 hotel, ${stopsPerDayGuide(days, intent?.pace)} for dayIndex 0 to ${days - 1}, ` +
     `1 packing checklist, and 1–2 reminders. Interests in the ask shape which places you pick, not the shape of the day. ` +
     `Each day-scoped activity must include dayIndex and dayLabel ("Day 1"…"Day ${days}"), startTime, and endTime (HH:mm). ` +
     `Do not place all sightseeing/meals on dayIndex 0. ` +
@@ -2328,6 +2348,7 @@ export default async function handler(req, res) {
       text: askText,
       tripContext,
       origin,
+      requireItinerary: body?.requireItinerary === true,
     });
     const isRecommendation = askPlan.isRecommendation;
     // Only create_trip needs rerouting: it is the mode that turns a discovery ask
@@ -2444,9 +2465,27 @@ export default async function handler(req, res) {
       });
     }
 
-    const extractedDates =
+    // What the user literally asked for (length, dates or holiday, pace), read once
+    // from their own words and enforced below. Explicit dates win; a holiday
+    // phrase ("for the holidays") becomes an ASSUMED date window, flagged to the app.
+    const explicitRange =
       mode === "create_trip" && !usesRecommendationPrompt
         ? extractTripDateRangeFromText(rawUserText, referenceDate)
+        : null;
+    const tripIntent =
+      mode === "create_trip" && !usesRecommendationPrompt
+        ? extractTripIntent(askText, referenceDate, explicitRange)
+        : null;
+    const extractedDates = explicitRange
+      ? explicitRange
+      : tripIntent?.startDate && tripIntent?.endDate
+        ? {
+            startDate: tripIntent.startDate,
+            endDate: tripIntent.endDate,
+            source: tripIntent.datesSource,
+            assumed: tripIntent.datesAssumed,
+            holiday: tripIntent.holiday,
+          }
         : null;
 
     // Recommendation asks must never get itinerary-shaped prose appended —
@@ -2457,7 +2496,7 @@ export default async function handler(req, res) {
     const text = usesRecommendationPrompt
       ? enforceRecommendationAsk(askText, askPlan, recommendationCount)
       : mode === "create_trip"
-        ? enforceCreateTripDays(rawUserText, referenceDate, extractedDates)
+        ? enforceCreateTripDays(rawUserText, referenceDate, extractedDates, tripIntent)
         : enforceItemCount(rawUserText, mode, askPlan);
 
     // Structural item floors (schema minItems), not just prose.
@@ -2592,6 +2631,7 @@ export default async function handler(req, res) {
           event: "create_trip_request",
           createTripMinItems,
           extractedDates,
+          tripIntent,
           rawPreview: rawUserText.slice(0, 180),
         })
       );
@@ -3138,8 +3178,17 @@ export default async function handler(req, res) {
         trip = applyExtractedDatesToTrip(trip, extractedDates);
       }
       trip = normalizeCreateTripDates(trip, referenceDate);
-      const inferredDays = inferTripDayCountFromText(rawUserText);
-      if (
+      const inferredDays = tripIntent?.days ?? inferTripDayCountFromText(rawUserText);
+      // The requested length is exact. The model sometimes returns dates that span
+      // N+1 days (or N-1) for "N days"; trim/extend them to the asked length. Dates
+      // the user typed are never touched.
+      if (tripIntent?.days && tripIntent.days >= 2) {
+        if (trip.isDatesSet) {
+          repairTripDates(trip, tripIntent);
+        } else {
+          trip.unscheduledDaysCount = tripIntent.days;
+        }
+      } else if (
         inferredDays &&
         inferredDays >= 2 &&
         !trip.isDatesSet &&
@@ -3155,6 +3204,14 @@ export default async function handler(req, res) {
           )
         : [];
       cleanedItems = applyNamedStayToItems(cleanedItems, extractNamedStay(rawUserText), trip);
+      const validation = tripIntent
+        ? validateAgainstIntent(cleanedItems, tripIntent, dayCount)
+        : null;
+      if (validation && !validation.ok) {
+        console.warn(
+          JSON.stringify({ event: "intent_validation_failed", dayCount, issues: validation.issues })
+        );
+      }
       const untimedBeforeLayout = countUntimedStops(cleanedItems);
       // Deterministic pass: each day morning → night, no overlaps, no
       // "start your day" stop at 8:45 PM.
@@ -3177,6 +3234,22 @@ export default async function handler(req, res) {
         alternatives: [],
         items: cleanedItems,
         routing,
+        // What was understood from the ask, so the app can show "Dec 22 – 31
+        // (assumed)" and skip its own refills when the plan already satisfies it.
+        tripIntent: tripIntent
+          ? {
+              days: dayCount,
+              startDate: trip.isDatesSet ? trip.startDate : null,
+              endDate: trip.isDatesSet ? trip.endDate : null,
+              datesAssumed: Boolean(trip.isDatesSet && tripIntent.datesAssumed),
+              holiday: tripIntent.holiday,
+              pace: tripIntent.pace,
+              travelers: tripIntent.travelers,
+              interests: tripIntent.interests,
+              satisfied: validation ? validation.ok : true,
+              issues: validation?.issues ?? [],
+            }
+          : undefined,
       });
     }
 
