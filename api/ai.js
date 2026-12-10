@@ -7,6 +7,7 @@ import {
   responseWithStructuredError,
 } from "../lib/auth.js";
 import { loadConfig } from "../lib/config.js";
+import { layoutItinerary, countUntimedStops } from "../lib/itineraryLayout.js";
 /**
  * TripStacks AI backend — POST /api/ai
  *
@@ -54,6 +55,16 @@ function resolveThinkingLevel(mode, model, env = process.env) {
     .toLowerCase();
   return THINKING_LEVELS.includes(raw) ? raw : null;
 }
+
+// Time budget. The app gives up after 120 s (TripStacksAIClient timeoutInterval),
+// and a create_trip can chain a first call, a schema retry, a compact retry and
+// two refills — each a full medium-thinking generation. Without a budget the
+// app sits on its loader until its own timeout and then shows a generic error.
+// Each Gemini call is capped, and a retry only starts when enough time is left
+// for it to finish; otherwise the best answer so far is returned.
+const REQUEST_BUDGET_MS = 95_000;
+const GEMINI_CALL_TIMEOUT_MS = 55_000;
+const MIN_RETRY_BUDGET_MS = 25_000;
 
 const PLAN_DAY_KINDS = ["activity", "reminder", "checklist", "flight"];
 const PLAN_DAY_INTENTS = [
@@ -397,12 +408,12 @@ PlanItem fields (ALWAYS include every field; use "" or null if not applicable):
 - dayIndex: integer or null (0-based day offset when multi-day / scoped)
 - dayLabel: short label or ""
 - title, subtitle, location, notes: strings
-- startTime / endTime: HH:mm (preferred), ISO-8601, or null. For day_plan / multi_day_plan / create_trip venue activities, BOTH are required.
+- startTime / endTime: local destination time as "HH:mm" on a 24-hour clock, or null. For day_plan / multi_day_plan / create_trip venue activities, BOTH are required.
 - checklistItemsText: newline-separated string (checklists)
 - flightFromCode / flightToCode / flightNumber: flight only; else ""
 - confidence: 0.0–1.0
 - sourceSnippet: key phrase from the user prompt that caused the item
-- latitude / longitude: approximate decimal degrees for the place itself (null only if genuinely unknown). Required for place items — these are used to verify the place is where you claim it is.
+- latitude / longitude: approximate decimal degrees for the place itself (null only if genuinely unknown). Required for place items and venue activities — these are used to verify the place is where you claim it is and to order each day's route.
 
 Rules:
 - Set dayID to null for ALL items.
@@ -437,6 +448,25 @@ Rules:
 4. Deduped against existing context and self?
 5. All required fields present?
 6. For day_plan / multi_day_plan / create_trip full itinerary: every venue activity has startTime AND endTime (HH:mm), ordered chronologically?
+`;
+
+/**
+ * How a real day of travel is shaped. Shared by plan_day and create_trip so a
+ * day reads like something a person would actually do, not a list of picks
+ * with clock times attached.
+ */
+const HUMAN_DAY_RULES = `
+## How a real travel day works (HARD for any scheduled day)
+- Times are LOCAL time at the destination, written "HH:mm" on a 24-hour clock ("08:45" is morning, "20:45" is night). Never use AM/PM, never ISO dates, never a time zone.
+- A day has a shape: morning (08:00–12:00) → lunch (12:00–14:30) → afternoon (14:00–18:00) → dinner (18:30–21:30) → optional night out. A stop described as breakfast / coffee / "start the day" belongs in the morning; dinner and nightlife belong in the evening.
+- Meals at meal times: breakfast or coffee 07:30–10:00, lunch 12:00–14:30, dinner 18:30–21:30 (later in Spain/Portugal/Latin America is fine).
+- Realistic durations: coffee 30–60 min, meals 60–90 min, museum 90–150 min, viewpoint 20–45 min, hike/beach 2–4 h. Leave 15–30 min between stops for getting around.
+- Geography: each day stays in one area or two adjacent neighborhoods, and stops are ordered so the route doesn't zig-zag across town. Put far-out day trips on their own day.
+- Sunset-dependent stops (viewpoints, rooftop bars) go at the destination's real sunset for the season of the trip (use referenceDate / trip dates), not a fixed 17:30.
+- Respect opening hours: no museums before ~10:00 or after ~18:00, no markets at night unless they are night markets.
+- Arrival and departure days are lighter. The first evening is a good time for a relaxed dinner near the hotel.
+- Interests ("we love viewpoints", "foodies") shape WHICH places you pick and how many per day — they never turn the trip into a list of one kind. Every day still has meals and a sensible flow.
+- Include approximate latitude/longitude for every venue activity.
 `;
 
 function buildPlanDayPrompt(plan) {
@@ -474,6 +504,7 @@ favoriteFoodCSV / drinksAlcohol / interestsCSV silently bias choices.
 
 ## Day structure (day_plan / multi_day_plan only)
 Morning→night, 2–3 proximity clusters, realistic meal + sightseeing pacing, 15–30 min transit gaps.
+${HUMAN_DAY_RULES}
 CRITICAL for day_plan: return MULTIPLE separate activity items (typically 6–8) — one venue/stop per item with its own title/location/startTime/endTime.
 CRITICAL timing: EVERY kind=activity MUST include both startTime AND endTime as HH:mm (24h). Example: breakfast "09:00"/"10:00", museum "10:30"/"12:30", lunch "12:45"/"14:00", afternoon "14:30"/"16:30", dinner "19:00"/"20:30".
 Durations should fit the stop (meals ~60–90m, major attractions ~90–180m, cafes ~45–75m). Sequence times chronologically with no overlaps and short gaps between stops.
@@ -748,22 +779,28 @@ HARD FLOOR for get_started: items.length ≥ 8 unless the user explicitly declin
 When seeding restaurants/activities, still set startTime/endTime (HH:mm) so the trip opens as a usable schedule.
 
 ### full_itinerary (pack it)
-Fill the stay for the trip length (use dates or unscheduledDaysCount; default 3–5 days — honor longer asks such as a week or 8–14 days):
+Fill the stay for the trip length (use dates or unscheduledDaysCount; default 3–5 days — honor longer asks such as a week or 8–14 days).
+The items array IS the day-by-day plan the user will see as Day 1, Day 2, … — every day must stand on its own as a day someone could actually follow.
+Density by trip length D:
+- D ≤ 5: a FULL day on every dayIndex — a morning stop, lunch, 1–2 afternoon stops, and dinner (4–6 timed stops per day).
+- D 6–9: 2–3 timed stops per day (one meal + one or two highlights).
+- D ≥ 10: 1–2 timed stops per day; keep notes very short so everything fits.
+Always:
 - 1 primary hotel (or 1 per city if multi-city) — dayIndex 0, dayLabel "Day 1"
-- ~1–2 meals/day as restaurant/cafe/bar activities on shorter trips (vary cuisine/neighborhood)
-- ~2–3 activities/attractions per day on shorter trips; for long stays, one real highlight on most days is enough
+- Vary cuisine and neighborhood across meals; no two meals at the same place
 - 1 flight item if flights are implied; else skip
 - 1 solid packing checklist (8–12 lines in checklistItemsText) — dayIndex 0
 - 2–4 reminders (visa/passport, reservations, transit passes, etc.) — dayIndex 0
-Never stop at 1–3 filler highlights. Do not pack 4 meals × every day on long trips — the items array must still fit in one response.
+Never stop at 1–3 filler highlights. On long trips (10+ days) keep it to 1–2 stops a day so the items array still fits in one response.
 HARD FLOOR: items.length must be ≥ 8 for any 2+ day trip (hotel + checklist + reminders + real venue highlights). A single hotel is NEVER a valid full_itinerary.
 CRITICAL timing: every venue activity (meals + attractions) MUST set both startTime and endTime as HH:mm, sequenced morning→night on that day with no overlaps. Hotel / checklist / reminder items may leave times null.
 Keep notes to one short sentence so the full items array fits in one response.
 
+${HUMAN_DAY_RULES}
 ## Day spreading (HARD — full_itinerary and any multi-day ask)
 - unscheduledDaysCount (or date span) is the trip length D. Honor D even when D is 6, 8, 10, or more — never shrink the trip to 5 days.
 - Every day-scoped activity/meal MUST set dayIndex (0…D-1) AND dayLabel ("Day 1"…"Day D").
-- Spread venue activities across the stay. For long trips, one highlight on most days beats stuffing Day 1.
+- Spread venue activities across the stay. For trips of 10 or more days, one or two highlights on most days beats stuffing Day 1.
 - NEVER dump the whole itinerary on dayIndex 0 / "Day 1" when D ≥ 2.
 - Hotel / packing checklist / prep reminders may stay on dayIndex 0; sightseeing and meals must not.
 - Example: a 5-day trip should include Day 1…Day 5 labels; an 8-day trip should still be 8 days on the trip object.
@@ -1443,6 +1480,12 @@ function isPlanDaySingleKindIntent(intent) {
   );
 }
 
+/** plan_day intents that are a timed day (or days), as opposed to a list. */
+function isScheduledPlanDayIntent(intent) {
+  const i = safeString(intent).toLowerCase();
+  return i === "day_plan" || i === "multi_day_plan";
+}
+
 /** Drop the obsolete create_trip intent label (collapsed into get_started). */
 function normalizeCreateTripIntent(intent) {
   const i = safeString(intent);
@@ -1495,6 +1538,14 @@ function inferTripDayCountFromText(text) {
   return null;
 }
 
+/** How many timed stops each day should get, by trip length. */
+function stopsPerDayGuide(days) {
+  const d = Number(days) || 0;
+  if (d <= 5) return "a full day on every dayIndex: a morning stop, lunch, 1–2 afternoon stops and dinner (4–6 timed stops per day)";
+  if (d <= 9) return "2–3 timed stops on every dayIndex (one meal plus one or two highlights)";
+  return "1–2 timed stops on most dayIndexes (keep notes very short)";
+}
+
 /** Append hard day-count + spread + item-count requirements for create_trip. */
 function enforceCreateTripDays(text, referenceDate = new Date(), extractedDates = null) {
   const raw = safeString(text).trim();
@@ -1539,8 +1590,8 @@ function enforceCreateTripDays(text, referenceDate = new Date(), extractedDates 
       ? ""
       : `Set trip.isDatesSet=true with YYYY-MM-DD dates when the user gave calendar dates; otherwise unscheduledDaysCount=${days}. `) +
     stayLine +
-    ` Return AT LEAST ${minItems} items: 1 hotel, one real highlight on most dayIndexes from 0 to ${days - 1} (not 4 meals per day), ` +
-    `1 packing checklist, and 1–2 reminders. ` +
+    ` Return AT LEAST ${minItems} items: 1 hotel, ${stopsPerDayGuide(days)} for dayIndex 0 to ${days - 1}, ` +
+    `1 packing checklist, and 1–2 reminders. Interests in the ask shape which places you pick, not the shape of the day. ` +
     `Each day-scoped activity must include dayIndex and dayLabel ("Day 1"…"Day ${days}"), startTime, and endTime (HH:mm). ` +
     `Do not place all sightseeing/meals on dayIndex 0. ` +
     `Never return only accommodations — a single hotel is invalid. Keep notes under 12 words.`
@@ -1847,10 +1898,21 @@ function buildCreateTripSlotList(days, destination) {
   );
   for (let d = 0; d < n; d++) {
     const label = `Day ${d + 1}`;
-    const category = kinds[d % kinds.length];
-    lines.push(
-      `${i++}. kind=activity category=${category} dayIndex=${d} dayLabel="${label}" — one real ${category} with startTime/endTime HH:mm`
-    );
+    if (n <= 5) {
+      // A short-trip refill used to ask for one venue a day, which recreated
+      // the thin itinerary the prompt now forbids.
+      lines.push(
+        `${i++}. kind=activity category=cafe dayIndex=${d} dayLabel="${label}" — morning stop with startTime/endTime HH:mm`,
+        `${i++}. kind=activity category=restaurant dayIndex=${d} dayLabel="${label}" — lunch with startTime/endTime HH:mm`,
+        `${i++}. kind=activity category=attraction dayIndex=${d} dayLabel="${label}" — afternoon stop with startTime/endTime HH:mm`,
+        `${i++}. kind=activity category=restaurant dayIndex=${d} dayLabel="${label}" — dinner with startTime/endTime HH:mm`
+      );
+    } else {
+      const category = kinds[d % kinds.length];
+      lines.push(
+        `${i++}. kind=activity category=${category} dayIndex=${d} dayLabel="${label}" — one real ${category} with startTime/endTime HH:mm`
+      );
+    }
   }
   lines.push(
     `${i++}. kind=checklist dayIndex=0 dayLabel="Day 1" — packing list with 6 short lines in checklistItemsText`
@@ -1871,6 +1933,16 @@ function createTripVenueCount(items) {
   ).length;
 }
 
+function createTripHasHotel(items) {
+  if (!Array.isArray(items)) return false;
+  return items.some(
+    (item) =>
+      item &&
+      safeString(item.kind).toLowerCase() === "activity" &&
+      safeString(item.category).toLowerCase() === "hotel"
+  );
+}
+
 function isCreateTripUnderDelivered(trip, items, text, truncated) {
   const draftTrip = trip && typeof trip === "object" ? trip : {};
   const minItems = minCreateTripItemCount(draftTrip, text);
@@ -1883,7 +1955,8 @@ function isCreateTripUnderDelivered(trip, items, text, truncated) {
   return (
     truncated ||
     itemCount < minItems ||
-    venueCount < Math.max(4, Math.min(days, 8))
+    venueCount < Math.max(4, Math.min(days, 8)) ||
+    !createTripHasHotel(items)
   );
 }
 
@@ -2209,6 +2282,10 @@ export default async function handler(req, res) {
     return res.status(405).json({ error: "Method not allowed" });
   }
 
+  const startedAt = Date.now();
+  const remainingMs = () => REQUEST_BUDGET_MS - (Date.now() - startedAt);
+  const hasRetryBudget = () => remainingMs() >= MIN_RETRY_BUDGET_MS;
+
   const services = buildServices();
   const { cfg, rl, quota, spend } = services;
 
@@ -2441,12 +2518,12 @@ export default async function handler(req, res) {
           : mode === "create_trip"
             ? "Unless clarificationNeeded: items MUST be a real itinerary (never just a hotel). " +
               `The items array MUST contain at least ${createTripMinItems} entries (schema-enforced). ` +
-              "One highlight per day is enough for long trips — do not write 4–5 venues per day. " +
+              `Day density: ${stopsPerDayGuide(createTripDayCount(extractedDates ? { isDatesSet: true, startDate: extractedDates.startDate, endDate: extractedDates.endDate } : {}, rawUserText))}. ` +
               (extractedDates
                 ? `HARD: trip.isDatesSet=true, startDate=${extractedDates.startDate}, endDate=${extractedDates.endDate}, unscheduledDaysCount=0. `
                 : "Set unscheduledDaysCount (or dates) to the stated length. ") +
               "Spread activities across EVERY dayIndex — never dump everything on day 0. " +
-              "Each day-scoped activity needs dayIndex, dayLabel, startTime, and endTime. Keep notes under 12 words so the full array fits."
+              "Each day-scoped activity needs dayIndex, dayLabel, startTime, and endTime (local HH:mm, 24-hour), in morning→night order. Keep notes under 12 words so the full array fits."
             : undefined;
 
     const userMessage = {
@@ -2555,9 +2632,17 @@ export default async function handler(req, res) {
             : 0.5;
       const schema = options.responseSchema || responseSchema;
       const thinkingLevel = resolveThinkingLevel(resolvedMode, model);
-      const geminiRes = await fetch(url.toString(), {
+      const callBudget = Math.min(GEMINI_CALL_TIMEOUT_MS, remainingMs());
+      if (callBudget < 5_000) {
+        return { ok: false, status: 504, error: "AI request timed out", timedOut: true };
+      }
+      const callStartedAt = Date.now();
+      let geminiRes;
+      try {
+        geminiRes = await fetch(url.toString(), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        signal: AbortSignal.timeout(callBudget),
         body: JSON.stringify({
           systemInstruction: {
             parts: [{ text: systemInstruction }],
@@ -2577,7 +2662,23 @@ export default async function handler(req, res) {
             ...(thinkingLevel ? { thinkingConfig: { thinkingLevel } } : {}),
           },
         }),
-      });
+        });
+      } catch (err) {
+        if (err?.name === "TimeoutError" || err?.name === "AbortError") {
+          console.error(
+            JSON.stringify({
+              event: "gemini_timeout",
+              mode: resolvedMode,
+              thinkingLevel,
+              callBudgetMs: callBudget,
+              latencyMs: Date.now() - callStartedAt,
+              elapsedMs: Date.now() - startedAt,
+            })
+          );
+          return { ok: false, status: 504, error: "AI request timed out", timedOut: true };
+        }
+        throw err;
+      }
 
       const upstreamText = await geminiRes.text();
       if (!geminiRes.ok) {
@@ -2588,6 +2689,8 @@ export default async function handler(req, res) {
             event: "gemini_http_error",
             mode: resolvedMode,
             status: geminiRes.status,
+            thinkingLevel,
+            latencyMs: Date.now() - callStartedAt,
             upstream: String(upstreamText).slice(0, 900),
           })
         );
@@ -2622,6 +2725,8 @@ export default async function handler(req, res) {
           ok: Boolean(parsed && typeof parsed === "object"),
           itemCount,
           truncated: finishReason === "MAX_TOKENS" || finishReason === "LENGTH",
+          thinkingLevel,
+          latencyMs: Date.now() - callStartedAt,
           isDatesSet: parsed?.trip?.isDatesSet ?? null,
           startDate: parsed?.trip?.startDate ?? null,
           endDate: parsed?.trip?.endDate ?? null,
@@ -2704,7 +2809,11 @@ export default async function handler(req, res) {
       }
     }
     // Parse failure: retry once with a smaller, shorter payload (truncation / empty candidates).
-    if (!firstCall.ok && firstCall.error === "Gemini returned no usable JSON") {
+    if (
+      !firstCall.ok &&
+      firstCall.error === "Gemini returned no usable JSON" &&
+      hasRetryBudget()
+    ) {
       const compactCreateMin =
         mode === "create_trip" ? Math.min(createTripMinItems, 10) : 0;
       // Prefer the user's explicit N; otherwise a compact but still useful floor (skip single-kind = 0).
@@ -2800,7 +2909,7 @@ export default async function handler(req, res) {
 
       const priorCount = Array.isArray(result.items) ? result.items.length : 0;
       const minAcceptable = Math.max(3, Math.floor(recommendationCount * 0.6));
-      if (priorCount < minAcceptable) {
+      if (priorCount < minAcceptable && hasRetryBudget()) {
         const rejected = inRange.dropped
           .map((d) => `${d.title} (~${d.miles} mi)`)
           .join("; ");
@@ -2842,7 +2951,7 @@ export default async function handler(req, res) {
       const priorCount = Array.isArray(result.items) ? result.items.length : 0;
       const targetCount = placeFinderMinItems;
       const minAcceptable = requestedPlaceCount != null ? requestedPlaceCount : 8;
-      if (priorCount > 0 && priorCount < minAcceptable) {
+      if (priorCount > 0 && priorCount < minAcceptable && hasRetryBudget()) {
         const retryCall = await callGemini(
           {
             ...userMessage,
@@ -2875,7 +2984,7 @@ export default async function handler(req, res) {
       const targetCount = Math.max(planDayMinItems, requestedPlaceCount ?? 6);
       const minAcceptable =
         requestedPlaceCount != null ? requestedPlaceCount : 5;
-      if (priorCount > 0 && priorCount < minAcceptable) {
+      if (priorCount > 0 && priorCount < minAcceptable && hasRetryBudget()) {
         const retryCall = await callGemini(
           {
             ...userMessage,
@@ -2906,6 +3015,17 @@ export default async function handler(req, res) {
     ) {
       // Thin drafts (especially Toronto) sometimes return only a hotel — refill with explicit slots.
       for (let attempt = 0; attempt < 2; attempt++) {
+        if (!hasRetryBudget()) {
+          console.warn(
+            JSON.stringify({
+              event: "retry_skipped_budget",
+              mode,
+              attempt,
+              elapsedMs: Date.now() - startedAt,
+            })
+          );
+          break;
+        }
         if (
           !isCreateTripUnderDelivered(
             result.trip,
@@ -3035,6 +3155,20 @@ export default async function handler(req, res) {
           )
         : [];
       cleanedItems = applyNamedStayToItems(cleanedItems, extractNamedStay(rawUserText), trip);
+      const untimedBeforeLayout = countUntimedStops(cleanedItems);
+      // Deterministic pass: each day morning → night, no overlaps, no
+      // "start your day" stop at 8:45 PM.
+      cleanedItems = layoutItinerary(cleanedItems);
+      console.log(
+        JSON.stringify({
+          event: "itinerary_layout",
+          mode,
+          dayCount,
+          items: cleanedItems.length,
+          untimedBeforeLayout,
+          elapsedMs: Date.now() - startedAt,
+        })
+      );
       return res.status(200).json({
         intent: normalizeCreateTripIntent(result.intent),
         clarificationNeeded: Boolean(result.clarificationNeeded),
@@ -3056,6 +3190,12 @@ export default async function handler(req, res) {
     let cleanedItems = result.items
       .map((item) => sanitizeItem(item, mode))
       .filter(Boolean);
+
+    // A scheduled day gets the same deterministic layout as create_trip.
+    // Options lists, checklists, reminders and flights keep the model's order.
+    if (mode === "plan_day" && isScheduledPlanDayIntent(result.intent)) {
+      cleanedItems = layoutItinerary(cleanedItems);
+    }
 
     // A distance-bounded place_finder ask gets the same radius backstop.
     if (mode === "place_finder") {
