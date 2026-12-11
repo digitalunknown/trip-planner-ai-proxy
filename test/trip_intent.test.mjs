@@ -18,6 +18,7 @@ import {
   openDestinationIdeas,
   inferPreferenceCues,
   textNamesAPlace,
+  isUnparseableAsk,
   continentOnlyAsk,
   needsHolidayDates,
   modeFromAsk,
@@ -41,6 +42,7 @@ import {
   buildSkeletonSchema,
   minNightsPerBase,
   generateDayChunk,
+  isPlaceholderDestination,
 } from "../lib/createTripPipeline.js";
 
 const handler = (await import("../api/ai.js")).default;
@@ -769,7 +771,7 @@ test("handler: ambiguous holiday asks instead of guessing, and answers are merge
   const calls = stubPipeline({ skeleton: SKELETON(10) });
   const res = makeRes();
   await handler(
-    { method: "POST", headers: {}, body: { mode: "create_trip", text: "I want a 10 day trip for the holidays" } },
+      { method: "POST", headers: {}, body: { mode: "create_trip", requireItinerary: true, text: "I want a 10 day trip for the holidays" } },
     res
   );
   assert.equal(res.statusCode, 200);
@@ -812,7 +814,7 @@ test("handler: conflicting length and dates clarify instead of picking one", asy
   const calls = stubPipeline({ skeleton: SKELETON(8) });
   const res = makeRes();
   await handler(
-    { method: "POST", headers: {}, body: { mode: "create_trip", text: "5 days in Rome from Dec 23-30" } },
+    { method: "POST", headers: {}, body: { mode: "create_trip", requireItinerary: true, text: "5 days in Rome from Dec 23-30" } },
     res
   );
   assert.equal(res.statusCode, 200);
@@ -1235,4 +1237,97 @@ test("handler: a continent duration is ideas, a named route is an itinerary, a r
   assert.notEqual(nonLatin.payload.mode, "clarify");
   assert.equal(nonLatin.payload.routing.deliverable, "full_itinerary");
   assert.equal(letters[0].kind, "single");
+});
+
+test("old clients get the legacy clarify body, and new clients keep questions", async () => {
+  const oldRes = makeRes();
+  await handler(
+    { method: "POST", headers: {}, body: { mode: "create_trip", text: "I want a 10 day trip for the holidays" } },
+    oldRes
+  );
+  assert.equal(oldRes.statusCode, 200);
+  assert.equal(oldRes.payload.mode, undefined);
+  assert.equal(oldRes.payload.intent, "clarification_needed");
+  assert.equal(oldRes.payload.clarificationNeeded, true);
+  assert.equal(oldRes.payload.items.length, 0);
+  assert.equal(oldRes.payload.trip, null);
+  assert.deepEqual(oldRes.payload.alternatives, []);
+  assert.equal(typeof oldRes.payload.clarificationPrompt, "string");
+  assert.ok(oldRes.payload.clarificationPrompt.length > 0);
+  assert.equal(oldRes.payload.questions, undefined);
+  assert.equal(oldRes.payload.routing.deliverable, "full_itinerary");
+
+  const newer = makeRes();
+  await handler(
+    { method: "POST", headers: {}, body: { mode: "create_trip", requireItinerary: false, text: "I want a 10 day trip for the holidays" } },
+    newer
+  );
+  assert.equal(newer.payload.mode, "clarify");
+  assert.ok(newer.payload.questions.some((q) => q.id === "holiday"));
+  assert.equal(newer.payload.clarificationNeeded, undefined);
+});
+
+test("gibberish and an Undetermined destination clarify instead of a placeholder trip", async () => {
+  assert.equal(isUnparseableAsk("asdf qwerty zxcv"), true);
+  assert.equal(isUnparseableAsk("plan a week in Lisbon"), false);
+  assert.equal(isUnparseableAsk("plan a trip"), false);
+  assert.equal(isPlaceholderDestination("Undetermined"), true);
+  assert.equal(isPlaceholderDestination("Lisbon"), false);
+
+  const undetermined = {
+    intent: "full_itinerary",
+    clarificationNeeded: false,
+    clarificationPrompt: "",
+    trip: { name: "Undetermined", destination: "Undetermined", isDatesSet: false, startDate: null, endDate: null, unscheduledDaysCount: 3, summary: "x" },
+    items: [stop(0, "hotel", "Stay in Undetermined", null, null), stop(0, "cafe", "Cafe", "09:00", "10:00")],
+  };
+  for (const requireItinerary of [true, undefined]) {
+    stubPipeline({ single: undetermined });
+    const res = makeRes();
+    await handler(
+      { method: "POST", headers: {}, body: { mode: "create_trip", requireItinerary, text: "asdf qwerty zxcv" } },
+      res
+    );
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.payload.trip, requireItinerary == null ? null : undefined);
+    assert.ok(!Array.isArray(res.payload.items) || res.payload.items.length === 0);
+    if (requireItinerary == null) {
+      assert.equal(res.payload.intent, "clarification_needed");
+      assert.equal(res.payload.clarificationNeeded, true);
+      assert.ok(res.payload.clarificationPrompt.length > 0);
+    } else {
+      assert.equal(res.payload.mode, "clarify");
+      assert.ok(res.payload.questions.some((q) => q.id === "destination"));
+    }
+  }
+});
+
+test("placeholder hotel titles are not shipped", async () => {
+  const items = [
+    stop(0, "hotel", "Stay in Lisbon", null, null),
+    stop(0, "hotel", "Undetermined", null, null),
+    stop(0, "hotel", "Hotel Palace", null, null),
+    stop(0, "cafe", "Cafe 0", "09:00", "10:00"),
+    stop(0, "restaurant", "Lunch 0", "12:30", "13:30"),
+    stop(0, "restaurant", "Dinner 0", "19:30", "21:00"),
+    stop(0, "attraction", "Sight 0", "15:00", "16:30"),
+  ];
+  stubPipeline({
+    single: {
+      intent: "full_itinerary",
+      clarificationNeeded: false,
+      clarificationPrompt: "",
+      trip: { name: "T", destination: "Lisbon", isDatesSet: false, startDate: null, endDate: null, unscheduledDaysCount: 3, summary: "x" },
+      items,
+    },
+  });
+  const res = makeRes();
+  await handler({ method: "POST", headers: {}, body: { mode: "create_trip", text: "Long weekend in Lisbon" } }, res);
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.payload.routing.deliverable, "full_itinerary");
+  const titles = res.payload.items.map((item) => item.title);
+  assert.equal(titles.includes("Hotel Palace"), true);
+  assert.equal(titles.includes("Cafe 0"), true);
+  assert.equal(titles.some((title) => /^Stay in\b/i.test(title)), false);
+  assert.equal(titles.includes("Undetermined"), false);
 });

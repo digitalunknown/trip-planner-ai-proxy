@@ -23,6 +23,7 @@ import {
   continentOnlyAsk,
   modeFromAsk,
   asksForRoadTrip,
+  isUnparseableAsk,
 } from "../lib/tripIntent.js";
 import {
   CHUNK_MIN_DAYS,
@@ -39,6 +40,8 @@ import {
   dropExtraLunches,
   dropStrayHotels,
   applyScheduleConstraints,
+  isPlaceholderStay,
+  isPlaceholderDestination,
 } from "../lib/createTripPipeline.js";
 /**
  * TripStacks AI backend — POST /api/ai
@@ -2618,6 +2621,22 @@ export default async function handler(req, res) {
       tripIntent
         ? resolvedDestination(askText, clarificationAnswers, tripContext?.destination)
         : null;
+    // The App Store client does not send requireItinerary and cannot decode
+    // {mode:'clarify', questions}. It already renders the origin-missing shape.
+    // A request that includes the field (true or false) keeps the questions shape.
+    const sendClarify = (questions, partialIntent) => {
+      if (body?.requireItinerary != null) {
+        return res.status(200).json({ mode: "clarify", questions, partialIntent });
+      }
+      return res.status(200).json({
+        intent: "clarification_needed",
+        clarificationNeeded: true,
+        clarificationPrompt: questions[0]?.prompt || "",
+        items: [],
+        ...(mode === "create_trip" ? { trip: null, alternatives: [] } : {}),
+        routing: describeRouting(askPlan, mode, resolvedMode),
+      });
+    };
     if (tripIntent) {
       const questions = buildClarification({ intent: tripIntent, destination, text: askText });
       if (questions.length) {
@@ -2628,11 +2647,7 @@ export default async function handler(req, res) {
             rawPreview: askText.slice(0, 180),
           })
         );
-        return res.status(200).json({
-          mode: "clarify",
-          questions,
-          partialIntent: partialIntentView(tripIntent, destination),
-        });
+        return sendClarify(questions, partialIntentView(tripIntent, destination));
       }
     }
     const extractedDates =
@@ -3394,6 +3409,15 @@ export default async function handler(req, res) {
         trip = applyExtractedDatesToTrip(trip, extractedDates);
       }
       trip = normalizeCreateTripDates(trip, referenceDate);
+      // Keyboard mash, or a destination the model left as Undetermined, is not a trip.
+      if (isPlaceholderDestination(trip.destination) || isUnparseableAsk(askText)) {
+        const questions = buildClarification({
+          intent: { ...(tripIntent || {}), holidayAmbiguous: false },
+          destination: null,
+          text: "",
+        });
+        return sendClarify(questions, partialIntentView(tripIntent, null));
+      }
       const inferredDays = tripIntent?.days ?? inferTripDayCountFromText(rawUserText);
       // The requested length is exact. The model sometimes returns dates that span
       // N+1 days (or N-1) for "N days"; trim/extend them to the asked length. Dates
@@ -3486,6 +3510,11 @@ export default async function handler(req, res) {
       // Deterministic pass: each day morning → night, no overlaps, no
       // "start your day" stop at 8:45 PM.
       cleanedItems = layoutItinerary(cleanedItems);
+      cleanedItems = cleanedItems.filter((item) => {
+        const cat = safeString(item?.category).toLowerCase();
+        if (cat !== "hotel" && cat !== "lodging" && cat !== "stay") return true;
+        return !isPlaceholderStay(item?.title) && !isPlaceholderDestination(item?.title);
+      });
       for (const item of cleanedItems) delete item.parentSite;
       console.log(
         JSON.stringify({
