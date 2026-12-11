@@ -25,6 +25,7 @@ import {
   asksForRoadTrip,
   asksForIslandHop,
   requestedRoutePlaces,
+  explicitCityStays,
   isPlaceDiscoveryAsk,
   isUnparseableAsk,
 } from "../lib/tripIntent.js";
@@ -49,9 +50,10 @@ import {
   ensureBaseLegs,
   alignHotelTitles,
   ensureHotelCoverage,
+  repairLegDestinations,
+  applyTrustedHolidayDates,
   isPlaceholderStay,
   isPlaceholderDestination,
-  trustHolidayGuess,
 } from "../lib/createTripPipeline.js";
 /**
  * TripStacks AI backend — POST /api/ai
@@ -2642,6 +2644,21 @@ export default async function handler(req, res) {
       tripIntent
         ? resolvedDestination(askText, clarificationAnswers, tripContext?.destination)
         : null;
+    // The App Store client does not send requireItinerary and cannot decode
+    // {mode:'clarify', questions}. It already renders the origin-missing shape.
+    const sendClarify = (questions, partialIntent) => {
+      if (body?.requireItinerary != null) {
+        return res.status(200).json({ mode: "clarify", questions, partialIntent });
+      }
+      return res.status(200).json({
+        intent: "clarification_needed",
+        clarificationNeeded: true,
+        clarificationPrompt: questions[0]?.prompt || "",
+        items: [],
+        ...(mode === "create_trip" ? { trip: null, alternatives: [] } : {}),
+        routing: describeRouting(askPlan, mode, resolvedMode),
+      });
+    };
     if (tripIntent) {
       const questions = buildClarification({ intent: tripIntent, destination, text: askText });
       if (questions.length) {
@@ -2652,11 +2669,7 @@ export default async function handler(req, res) {
             rawPreview: askText.slice(0, 180),
           })
         );
-        return res.status(200).json({
-          mode: "clarify",
-          questions,
-          partialIntent: partialIntentView(tripIntent, destination),
-        });
+        return sendClarify(questions, partialIntentView(tripIntent, destination));
       }
     }
     const extractedDates =
@@ -3016,7 +3029,14 @@ export default async function handler(req, res) {
     let firstCall = null;
     const chunkDayCount =
       mode === "create_trip" && !usesRecommendationPrompt ? tripIntent?.days ?? null : null;
-    if (chunkDayCount && chunkDayCount >= CHUNK_MIN_DAYS && chunkDayCount <= 30) {
+    const cityStays = explicitCityStays(plannedAsk);
+    // Short trips stay on one call. A city-by-city ask still needs the skeleton,
+    // because that is what assigns each city its own days, hotel, and leg.
+    const chunkThisTrip =
+      chunkDayCount &&
+      chunkDayCount <= 30 &&
+      (chunkDayCount >= CHUNK_MIN_DAYS || (cityStays?.stays?.length >= 2 && chunkDayCount >= 2));
+    if (chunkThisTrip) {
       try {
         const namedStay = extractNamedStay(rawUserText);
         const chunkBase = {
@@ -3043,6 +3063,7 @@ export default async function handler(req, res) {
             holidayPhrase: tripIntent?.holidayPhrase || "",
             roadTrip: asksForRoadTrip(plannedAsk),
             oneNightBases: asksForIslandHop(plannedAsk),
+            cityStays,
           }),
           chunkSystem,
           ask: plannedAsk,
@@ -3050,6 +3071,7 @@ export default async function handler(req, res) {
           modeHint: modeFromAsk(plannedAsk),
           roadTrip: asksForRoadTrip(plannedAsk),
           oneNightBases: asksForIslandHop(plannedAsk),
+          cityStays,
           routePlaces: requestedRoutePlaces(plannedAsk),
           statedDuration: Boolean(tripIntent?.days >= 2 && tripIntent?.daysSource && tripIntent.daysSource !== "holiday"),
           schedule: tripIntent?.schedule || null,
@@ -3428,23 +3450,15 @@ export default async function handler(req, res) {
       // N+1 days (or N-1) for "N days"; trim/extend them to the asked length. Dates
       // the user typed are never touched.
       if (tripIntent?.holidayPhrase && !tripIntent.startDate) {
-        const statedLength = tripIntent.days >= 2 && tripIntent.daysSource && tripIntent.daysSource !== "holiday";
         const guess = firstCall.holidayGuess || {
           start: result.trip?.startDate,
           end: result.trip?.endDate,
           confidence: result.trip?.holidayConfidence,
         };
-        // A place and a length already decide the trip. Dates stay unset
-        // unless the model is sure and the user did not state a length.
+        // Model-resolved dates with the year, only when confidence is high.
+        // A stated length still decides how many days; the holiday anchors the start.
         tripIntent.holiday = tripIntent.holiday || tripIntent.holidayPhrase;
-        if (!statedLength && trustHolidayGuess(guess)) {
-          trip.isDatesSet = true;
-          trip.startDate = guess.start;
-          trip.endDate = guess.end;
-          trip.unscheduledDaysCount = 0;
-          tripIntent.datesAssumed = true;
-          tripIntent.datesSource = tripIntent.datesSource || "holiday";
-        }
+        applyTrustedHolidayDates(trip, tripIntent, guess);
       }
       // A named length with no dates is the whole request. Do not keep a
       // calendar the model invented, and do not stop to ask for one.
@@ -3465,11 +3479,7 @@ export default async function handler(req, res) {
           destination: null,
           text: "",
         });
-        return res.status(200).json({
-          mode: "clarify",
-          questions,
-          partialIntent: partialIntentView(tripIntent, null),
-        });
+        return sendClarify(questions, partialIntentView(tripIntent, null));
       }
       if (tripIntent?.days && tripIntent.days >= 2) {
         if (trip.isDatesSet) {
@@ -3497,7 +3507,9 @@ export default async function handler(req, res) {
       // here. The refill below replaces the stop the duplicate took with it.
       const deduped = dedupeStops(cleanedItems);
       const roadTrip = asksForRoadTrip(plannedAsk);
-      const keepOneNights = roadTrip || asksForIslandHop(plannedAsk);
+      // One night per city only when the user listed the days that way, or asked
+      // for a road trip. An island hop still stays under one base change per four days.
+      const keepOneNights = roadTrip || Boolean(cityStays?.perDay);
       cleanedItems = repairMealCategories(deduped.items);
       cleanedItems = dropExtraLunches(dropExtraDinners(cleanedItems));
       cleanedItems = dropStrayHotels(cleanedItems, firstCall?.dayPlans || null, dayCount);
@@ -3569,6 +3581,7 @@ export default async function handler(req, res) {
       // A flight is not on the stop timeline, so move that day's stops past
       // the leg before layout. Ground legs are activities and layout pushes
       // overlaps, but the same shift keeps both kinds consistent.
+      cleanedItems = repairLegDestinations(cleanedItems, firstCall?.dayPlans || null, plannedAsk);
       cleanedItems = shiftStopsAfterTravel(cleanedItems);
       // Deterministic pass: each day morning → night, no overlaps, no
       // "start your day" stop at 8:45 PM. The schedule pass runs after layout

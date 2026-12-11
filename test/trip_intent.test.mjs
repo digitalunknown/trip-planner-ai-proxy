@@ -30,6 +30,7 @@ import {
   resolveComputableHoliday,
   requestedRoutePlaces,
   asksForIslandHop,
+  explicitCityStays,
 } from "../lib/tripIntent.js";
 import {
   dedupeStops,
@@ -54,6 +55,10 @@ import {
   ensureBaseLegs,
   alignHotelTitles,
   ensureHotelCoverage,
+  repairLegDestinations,
+  applyExplicitCityStays,
+  applyTrustedHolidayDates,
+  maxBases,
   buildSkeletonSystemPrompt,
   buildSkeletonSchema,
   minNightsPerBase,
@@ -792,7 +797,7 @@ test("handler: ambiguous holiday asks instead of guessing, and answers are merge
   const calls = stubPipeline({ skeleton: SKELETON(10) });
   const res = makeRes();
   await handler(
-    { method: "POST", headers: {}, body: { mode: "create_trip", text: "I want a 10 day trip for the holidays" } },
+      { method: "POST", headers: {}, body: { mode: "create_trip", requireItinerary: true, text: "I want a 10 day trip for the holidays" } },
     res
   );
   assert.equal(res.statusCode, 200);
@@ -835,7 +840,7 @@ test("handler: conflicting length and dates clarify instead of picking one", asy
   const calls = stubPipeline({ skeleton: SKELETON(8) });
   const res = makeRes();
   await handler(
-    { method: "POST", headers: {}, body: { mode: "create_trip", text: "5 days in Rome from Dec 23-30" } },
+      { method: "POST", headers: {}, body: { mode: "create_trip", requireItinerary: true, text: "5 days in Rome from Dec 23-30" } },
     res
   );
   assert.equal(res.statusCode, 200);
@@ -1389,7 +1394,7 @@ test("discovery wording stays ideas, and gibberish or a placeholder destination 
 
   const junk = makeRes();
   await handler(
-    { method: "POST", headers: {}, body: { mode: "create_trip", text: "asdf qwerty zxcv" } },
+    { method: "POST", headers: {}, body: { mode: "create_trip", requireItinerary: true, text: "asdf qwerty zxcv" } },
     junk
   );
   assert.equal(junk.payload.mode, "clarify");
@@ -1406,7 +1411,7 @@ test("discovery wording stays ideas, and gibberish or a placeholder destination 
   });
   const placeholder = makeRes();
   await handler(
-    { method: "POST", headers: {}, body: { mode: "create_trip", text: "plan a long weekend in bram" } },
+    { method: "POST", headers: {}, body: { mode: "create_trip", requireItinerary: true, text: "plan a long weekend in bram" } },
     placeholder
   );
   assert.equal(placeholder.payload.mode, "clarify");
@@ -1539,4 +1544,118 @@ test("hotels survive folding, titles match the address, and every listed place i
   assert.ok(legs.some((item) => item.title === "Train to Calder"));
   assert.equal(asksForIslandHop("island hop for a week"), true);
   assert.equal(asksForIslandHop("a week in bram"), false);
+});
+
+test("leg destinations are skeleton cities, never a prompt fragment or a bare country", () => {
+  const ask = "a week of snorkeling the reef across japan";
+  const plans = [
+    { city: "Bram", anchors: [] },
+    { city: "Bram", anchors: [] },
+    { city: "Japan", anchors: [], dayTrip: "Granada" },
+  ];
+  const repaired = repairLegDestinations(
+    [
+      { kind: "activity", category: "other", dayIndex: 0, title: "Train to snorkeling the reef", location: "Bram to snorkeling the reef" },
+      { kind: "flight", dayIndex: 2, title: "Flight to Japan", flightToCode: "Japan", flightFromCode: "Bram" },
+      { kind: "activity", category: "hotel", dayIndex: 2, title: "Inn", location: "1 Road, Tokyo, Japan", latitude: 35.68, longitude: 139.69 },
+      { kind: "activity", category: "other", dayIndex: 2, title: "Drive to Granada", location: "Tokyo to Granada" },
+      { kind: "activity", category: "other", dayIndex: 1, title: "Train to Calder", location: "Bram to Calder" },
+    ],
+    [{ city: "Bram" }, { city: "Calder", arriveBy: "train" }, plans[2]],
+    ask
+  );
+  assert.equal(repaired.find((item) => item.dayIndex === 0).title, "Train to Bram");
+  assert.equal(repaired.find((item) => item.kind === "flight").title, "Flight to Tokyo");
+  assert.equal(repaired.find((item) => item.kind === "flight").flightToCode, "Tokyo");
+  assert.equal(repaired.find((item) => item.dayIndex === 2 && item.kind !== "flight" && item.category !== "hotel").title, "Drive to Granada");
+  assert.equal(repaired.find((item) => item.dayIndex === 1).title, "Train to Calder");
+  for (const item of repaired.filter((entry) => / to /.test(entry.title))) {
+    assert.equal(/snorkeling|reef|japan/i.test(item.title), false);
+  }
+});
+
+test("a stop more than 50 km away keeps an outbound and a return", () => {
+  const hotel = { kind: "activity", category: "hotel", dayIndex: 1, title: "Inn", location: "Bram", latitude: 41.0, longitude: 12.0 };
+  const sight = { kind: "activity", category: "attraction", dayIndex: 1, title: "Hill fort", location: "Hill fort, Bram", latitude: 41.58, longitude: 12.0, startTime: "11:00", endTime: "13:00" };
+  const legs = addDayTripTravel([hotel, sight], [{ city: "Bram" }, { city: "Bram" }]);
+  const travel = legs.filter((item) => /^(?:Train|Bus|Drive|Flight|Ferry|Travel|Walk|Transit) to /.test(item.title));
+  assert.equal(travel.length, 2);
+  assert.equal(travel[0].dayIndex, 1);
+  assert.equal(travel[1].dayIndex, 1);
+});
+
+test("explicit city lists keep a base per city, and a far drop uses that day's base", () => {
+  assert.equal(inferDays("1 day in Bram, 1 day in Calder, 1 day in Denn").days, 3);
+  assert.equal(inferDays("bram, calder 1 wk").days, 7);
+  const perDay = explicitCityStays("1 day in Bram, 1 day in Calder, 1 day in Denn");
+  assert.equal(perDay.perDay, true);
+  const assigned = applyExplicitCityStays(
+    Array.from({ length: 3 }, () => ({ city: "Bram", anchors: ["Old sight"] })),
+    perDay
+  );
+  assert.deepEqual(assigned.map((day) => day.city), ["Bram", "Calder", "Denn"]);
+  const week = explicitCityStays("Bram, Calder 1 wk");
+  assert.equal(week.perDay, false);
+  const split = applyExplicitCityStays(
+    Array.from({ length: 7 }, () => ({ city: "Bram", anchors: [] })),
+    week
+  );
+  assert.ok(split.filter((day) => day.city === "Bram").length >= 2);
+  assert.ok(split.filter((day) => day.city === "Calder").length >= 2);
+  assert.equal(maxBases(21, "balanced") <= Math.floor(21 / 4) + 1, true);
+  assert.equal(maxBases(21, "packed") <= Math.floor(21 / 4) + 1, true);
+  const kept = dropOffBaseStops(
+    [
+      { kind: "activity", category: "hotel", dayIndex: 0, title: "Inn Bram", location: "Bram", latitude: 41, longitude: 12 },
+      { kind: "activity", category: "museum", dayIndex: 2, title: "Calder museum", location: "Calder", latitude: 48, longitude: 12 },
+    ],
+    [{ city: "Bram" }, { city: "Bram" }, { city: "Calder" }, { city: "Calder" }]
+  );
+  assert.equal(kept.some((item) => item.title === "Calder museum"), true);
+});
+
+test("high-confidence holiday dates keep the year, and a stated length still sets the span", () => {
+  const trip = { isDatesSet: false, startDate: null, endDate: null, unscheduledDaysCount: 7 };
+  const intent = extractTripIntent("a week in bram over spring break", TODAY);
+  assert.equal(intent.holidayPhrase, "spring break");
+  assert.equal(intent.startDate, null);
+  const applied = applyTrustedHolidayDates(trip, intent, { confidence: "high", start: "2027-03-15", end: "2027-03-26" });
+  assert.equal(applied, true);
+  assert.equal(trip.isDatesSet, true);
+  assert.equal(trip.startDate, "2027-03-15");
+  assert.equal(trip.endDate, "2027-03-21");
+  const diwali = { isDatesSet: false, startDate: null, endDate: null, unscheduledDaysCount: 10 };
+  const diwaliIntent = extractTripIntent("10 days in bram during diwali", TODAY);
+  assert.equal(applyTrustedHolidayDates(diwali, diwaliIntent, { confidence: "low", start: "2027-10-20", end: "2027-10-29" }), false);
+  assert.equal(diwali.startDate, null);
+  assert.equal(applyTrustedHolidayDates(diwali, diwaliIntent, { confidence: "high", start: "2027-10-20", end: "2027-10-29" }), true);
+  assert.equal(diwali.startDate, "2027-10-20");
+  assert.equal(diwali.endDate, "2027-10-29");
+});
+
+test("old clients get the legacy clarify body, and new clients keep questions", async () => {
+  const oldRes = makeRes();
+  await handler(
+    { method: "POST", headers: {}, body: { mode: "create_trip", text: "I want a 10 day trip for the holidays" } },
+    oldRes
+  );
+  assert.equal(oldRes.statusCode, 200);
+  assert.equal(oldRes.payload.mode, undefined);
+  assert.equal(oldRes.payload.intent, "clarification_needed");
+  assert.equal(oldRes.payload.clarificationNeeded, true);
+  assert.equal(oldRes.payload.items.length, 0);
+  assert.equal(oldRes.payload.trip, null);
+  assert.deepEqual(oldRes.payload.alternatives, []);
+  assert.equal(typeof oldRes.payload.clarificationPrompt, "string");
+  assert.ok(oldRes.payload.clarificationPrompt.length > 0);
+  assert.equal(oldRes.payload.questions, undefined);
+
+  const newer = makeRes();
+  await handler(
+    { method: "POST", headers: {}, body: { mode: "create_trip", requireItinerary: false, text: "I want a 10 day trip for the holidays" } },
+    newer
+  );
+  assert.equal(newer.payload.mode, "clarify");
+  assert.ok(newer.payload.questions.some((q) => q.id === "holiday"));
+  assert.equal(newer.payload.clarificationNeeded, undefined);
 });
