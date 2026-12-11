@@ -59,6 +59,44 @@ test("a holiday or duration alone never forces an itinerary", () => {
   assert.notEqual(p.deliverable, DELIVERABLES.FULL_ITINERARY);
 });
 
+test("requireItinerary does not override discovery or a food list", () => {
+  const discovery = resolveAskPlan({
+    mode: "create_trip",
+    text: "where should we go for the holidays, 10 days",
+    tripContext: {},
+    origin: null,
+    requireItinerary: true,
+  });
+  assert.equal(discovery.deliverable, DELIVERABLES.DESTINATIONS);
+  assert.equal(discovery.isRecommendation, true);
+  const food = resolveAskPlan({
+    mode: "create_trip",
+    text: "best street food in Bangkok",
+    tripContext: {},
+    origin: null,
+    requireItinerary: true,
+  });
+  assert.equal(food.deliverable, DELIVERABLES.RESTAURANTS);
+  assert.equal(food.isRecommendation, true);
+  const trip = resolveAskPlan({
+    mode: "create_trip",
+    text: "10 days Rome Dec 22-31",
+    tripContext: {},
+    origin: null,
+    requireItinerary: true,
+  });
+  assert.equal(trip.deliverable, DELIVERABLES.FULL_ITINERARY);
+  assert.equal(trip.isRecommendation, false);
+  const italy = resolveAskPlan({
+    mode: "create_trip",
+    text: "10 days in Italy over the holidays, we love food",
+    tripContext: {},
+    origin: null,
+  });
+  assert.equal(italy.deliverable, DELIVERABLES.FULL_ITINERARY);
+  assert.equal(italy.isRecommendation, false);
+});
+
 test("\"near me\" with no coordinates asks instead of guessing", () => {
   const p = plan("cool spots within 3 hours of me");
   assert.equal(p.needsOrigin, true);
@@ -257,6 +295,24 @@ test("no schema requires coordinates", () => {
     // They must still be offered, or the model has no way to return them.
     assert.ok(schema.properties.items.items.properties.latitude, `${name} should offer latitude`);
   }
+});
+
+test("ideas schema has no item enum and no minItems", () => {
+  // Gemini 400: "constraint that has too many states" when an array item's
+  // enum is combined with minItems. The ideas path must not send either.
+  const { buildRecommendationSchema } = __testables;
+  const schema = buildRecommendationSchema(
+    { deliverable: DELIVERABLES.DESTINATIONS },
+    10,
+    { includeTripShell: true }
+  );
+  const item = schema.properties.items.items;
+  assert.equal(schema.properties.items.minItems, undefined);
+  assert.equal(item.properties.category.enum, undefined);
+  assert.equal(item.properties.kind, undefined);
+  assert.equal(JSON.stringify(item).includes('"enum"'), false);
+  assert.ok(item.properties.latitude);
+  assert.ok(!item.required.includes("latitude"));
 });
 
 test("haversine sanity check", () => {

@@ -84,11 +84,11 @@ function withEnv(vars, fn) {
   });
 }
 
-test("code defaults: small modes low, create_trip medium", () => {
+test("code defaults: every mode low (create_trip was medium until Dec 2026)", () => {
   assert.equal(resolveThinkingLevel("plan_day", "gemini-3.6-flash", {}), "low");
   assert.equal(resolveThinkingLevel("place_finder", "gemini-3.6-flash", {}), "low");
   assert.equal(resolveThinkingLevel("recommendations", "gemini-3.6-flash", {}), "low");
-  assert.equal(resolveThinkingLevel("create_trip", "gemini-3.6-flash", {}), "medium");
+  assert.equal(resolveThinkingLevel("create_trip", "gemini-3.6-flash", {}), "low");
 });
 
 test("unknown modes send nothing", () => {
@@ -141,7 +141,7 @@ test("handler sends generationConfig.thinkingConfig.thinkingLevel per mode", asy
     });
     assert.ok(trip.length >= 1);
     for (const c of trip) {
-      assert.equal(c.body.generationConfig.thinkingConfig.thinkingLevel, "medium");
+      assert.equal(c.body.generationConfig.thinkingConfig.thinkingLevel, "low");
     }
   });
 });
