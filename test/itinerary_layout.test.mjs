@@ -209,6 +209,31 @@ test("overlapping stops are pushed later and every day is ordered", () => {
   assert.equal(countUntimedStops(items), 0);
 });
 
+test("a morning flight is the first item of its day", () => {
+  const items = layoutItinerary([
+    stop("Hotel Alfonso", 0, null, null, "hotel"),
+    stop("Alcazar", 0, "15:00", "17:00"),
+    {
+      kind: "flight",
+      dayIndex: 0,
+      title: "Flight to Barcelona",
+      startTime: "08:00",
+      endTime: "11:09",
+      flightFromCode: "Seville",
+      flightToCode: "Barcelona",
+      location: "",
+      category: "",
+    },
+  ]);
+  assert.equal(items[0].kind, "flight");
+  assert.equal(items[0].title, "Flight to Barcelona");
+  assert.equal(items[0].flightFromCode, "Seville");
+  assert.equal(items[0].flightToCode, "Barcelona");
+  assert.equal(items[0].location, "");
+  assert.equal(items[1].title, "Hotel Alfonso");
+  assert.ok(items.findIndex((i) => i.title === "Alcazar") > 0);
+});
+
 test("create_trip responses come back laid out day by day", async () => {
   stubGemini([
     {

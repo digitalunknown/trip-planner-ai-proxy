@@ -310,9 +310,12 @@ test("accommodations around a named place return only stays", async () => {
   assert.equal(res.payload.routing.isRecommendation, true);
   assert.ok(res.payload.items.every((i) => i.category === "hotel"));
 
-  // Schema must only permit hotels for a stays ask.
+  // Category is not an enum in the schema: Gemini 400s "too many states" when an
+  // item enum is combined with a counted array. The prompt still names hotels only.
   const schema = calls[0].generationConfig.responseSchema;
-  assert.deepEqual(schema.properties.items.items.properties.category.enum, ["hotel"]);
+  assert.equal(schema.properties.items.items.properties.category.enum, undefined);
+  assert.equal(schema.properties.items.minItems, undefined);
+  assert.match(calls[0].systemInstruction.parts[0].text, /Allowed categories: hotel/);
 });
 
 test("place_finder keeps its own prompt and drops out-of-radius picks", async () => {
