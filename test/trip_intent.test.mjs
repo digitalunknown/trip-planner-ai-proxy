@@ -26,7 +26,10 @@ import {
   mergeShortBases,
   planTravelLeg,
   shiftStopsAfterTravel,
+  addDayTripTravel,
+  dropExtraDinners,
   buildSkeletonSystemPrompt,
+  buildSkeletonSchema,
   minNightsPerBase,
 } from "../lib/createTripPipeline.js";
 
@@ -249,6 +252,8 @@ test("multi-city spans get a named stay per city and a timed travel leg", () => 
   assert.equal(travel[1].kind, "flight");
   assert.equal(travel[1].flightFromCode, "Seville");
   assert.equal(travel[1].flightToCode, "Barcelona");
+  assert.notEqual(travel[1].location, "Seville to Barcelona");
+  assert.equal(travel[1].location, "");
   const fallback = buildCityPlanItems({
     dayPlans: [{ city: "Madrid" }, { city: "Madrid" }, { city: "Madrid" }, { city: "Bilbao" }],
     dayCount: 4,
@@ -265,7 +270,7 @@ test("multi-city spans get a named stay per city and a timed travel leg", () => 
     fallbackCity: "Japan",
   });
   assert.equal(back.items.filter((i) => i.category === "hotel").length, 3);
-  assert.equal(back.items.filter((i) => i.title === "Train to Tokyo").length, 1);
+  assert.equal(back.items.filter((i) => i.title === "Travel to Tokyo").length, 1);
 });
 
 test("one-night bases fold into the neighbor; a two-night stay and a return night stay", () => {
@@ -279,6 +284,7 @@ test("one-night bases fold into the neighbor; a two-night stay and a return nigh
     { city: "Hakone", anchors: ["Onsen"] },
   ]);
   assert.equal(merged[2].city, "Tokyo");
+  assert.equal(merged[2].dayTrip, "Nara");
   assert.deepEqual(merged[2].anchors, ["Todai-ji"]);
   assert.equal(merged[3].city, "Kyoto");
   assert.equal(merged[5].city, "Hakone");
@@ -305,11 +311,27 @@ test("one-night bases fold into the neighbor; a two-night stay and a return nigh
 
 test("travel duration follows distance, and the leg pushes that day's stops", () => {
   const unknown = planTravelLeg("Madrid", "Seville", null, null);
-  assert.equal(unknown.mode, "train");
-  assert.equal(unknown.title, "Train to Seville");
+  assert.equal(unknown.mode, "travel");
+  assert.equal(unknown.title, "Travel to Seville");
   assert.equal(unknown.startTime, "08:00");
   assert.equal(unknown.endTime, "10:00");
   assert.equal(unknown.category, "other");
+  const naxos = planTravelLeg("Athens", "Naxos", { latitude: 37.98, longitude: 23.73 }, { latitude: 37.1, longitude: 25.38 });
+  assert.equal(naxos.mode, "ferry");
+  assert.equal(naxos.title, "Ferry to Naxos");
+  const crete = planTravelLeg("Athens", "Crete", { latitude: 37.98, longitude: 23.73 }, { latitude: 35.34, longitude: 25.14 });
+  assert.notEqual(crete.mode, "train");
+  assert.ok(crete.mode === "ferry" || crete.mode === "flight");
+  const vail = planTravelLeg("Vail", "Denver", { latitude: 39.64, longitude: -106.37 }, { latitude: 39.74, longitude: -104.99 });
+  assert.equal(vail.mode, "drive");
+  assert.equal(vail.title, "Drive to Denver");
+  const breck = planTravelLeg("Vail", "Breckenridge", { latitude: 39.64, longitude: -106.37 }, { latitude: 39.48, longitude: -106.04 });
+  assert.equal(breck.mode, "drive");
+  const asked = planTravelLeg("Madrid", "Seville", { latitude: 40.42, longitude: -3.7 }, { latitude: 37.39, longitude: -5.98 }, { mode: "bus" });
+  assert.equal(asked.mode, "bus");
+  assert.equal(asked.title, "Bus to Seville");
+  const islandTrain = planTravelLeg("Athens", "Santorini", { latitude: 37.98, longitude: 23.73 }, { latitude: 36.39, longitude: 25.46 }, { mode: "train" });
+  assert.notEqual(islandTrain.mode, "train");
   const hop = planTravelLeg(
     "Kyoto",
     "Nara",
@@ -365,6 +387,70 @@ test("placeholder stays and missing meals fail satisfied; a named hotel with bot
   const relaxed = validateAgainstIntent(noLunch, { days: 4, pace: "relaxed" }, 4);
   assert.deepEqual(relaxed.mealDays, []);
   assert.equal(relaxed.ok, true);
+  const arriving = [
+    ...noLunch,
+    { kind: "activity", category: "other", dayIndex: 3, title: "Train to Salzburg", startTime: "08:00", endTime: "10:30" },
+  ];
+  const skipped = validateAgainstIntent(arriving, { days: 4, pace: "balanced" }, 4);
+  assert.deepEqual(skipped.mealDays, [1]);
+});
+
+test("a far anchor gets an outbound and a return; a nearby stop does not", () => {
+  const hotel = { kind: "activity", category: "hotel", dayIndex: 0, title: "Hotel Alfonso", location: "Seville", latitude: 37.39, longitude: -5.99 };
+  const near = { kind: "activity", category: "attraction", dayIndex: 6, title: "Alcazar", latitude: 37.383, longitude: -5.991, startTime: "10:00", endTime: "12:00" };
+  const far = { kind: "activity", category: "attraction", dayIndex: 6, title: "Alhambra", location: "Granada", latitude: 37.177, longitude: -3.588, startTime: "11:00", endTime: "13:00" };
+  const lunch = { kind: "activity", category: "restaurant", dayIndex: 6, title: "Lunch", startTime: "12:30", endTime: "13:30" };
+  const dinner = { kind: "activity", category: "restaurant", dayIndex: 6, title: "Dinner", startTime: "19:30", endTime: "21:00" };
+  const plans = Array.from({ length: 7 }, () => ({ city: "Seville", anchors: [] }));
+  plans[6] = { city: "Seville", anchors: ["Alhambra"], dayTrip: "Granada", dayTripBy: "drive" };
+  const quiet = addDayTripTravel([hotel, near, lunch, dinner], plans);
+  assert.equal(quiet.filter((i) => isTravelTitle(i.title)).length, 0);
+  const trip = shiftStopsAfterTravel(addDayTripTravel([hotel, far, lunch, dinner], plans));
+  const titles = trip.filter((i) => i.dayIndex === 6 && isTravelTitle(i.title)).map((i) => i.title);
+  assert.deepEqual(titles, ["Drive to Granada", "Drive to Seville"]);
+  const outbound = trip.find((i) => i.title === "Drive to Granada");
+  const back = trip.find((i) => i.title === "Drive to Seville");
+  assert.equal(outbound.startTime, "08:00");
+  assert.ok(outbound.notes.includes("Long for a day trip"));
+  assert.ok(back.startTime > outbound.endTime);
+  const alhambra = trip.find((i) => i.title === "Alhambra");
+  assert.ok(alhambra.startTime >= outbound.endTime);
+  assert.ok(alhambra.endTime <= back.startTime);
+  const evening = trip.find((i) => i.title === "Dinner");
+  assert.ok(evening.startTime >= back.endTime);
+});
+
+function isTravelTitle(title) {
+  return /^(?:Train|Bus|Drive|Flight|Ferry|Travel) to /.test(title);
+}
+
+test("same-day contained landmarks collapse, and a day keeps one dinner", () => {
+  const { items } = dedupeStops([
+    { kind: "activity", category: "attraction", dayIndex: 2, title: "Acropolis" },
+    { kind: "activity", category: "attraction", dayIndex: 2, title: "Parthenon" },
+    { kind: "activity", category: "restaurant", dayIndex: 2, title: "Dinner by the Acropolis", startTime: "19:00" },
+    { kind: "activity", category: "restaurant", dayIndex: 2, title: "Dinner in Plaka", startTime: "21:00" },
+  ]);
+  assert.equal(items.filter((i) => i.title === "Acropolis").length, 1);
+  assert.equal(items.filter((i) => i.title === "Parthenon").length, 0);
+  const otherDay = dedupeStops([
+    { kind: "activity", category: "attraction", dayIndex: 2, title: "Acropolis" },
+    { kind: "activity", category: "attraction", dayIndex: 4, title: "Parthenon" },
+  ]);
+  assert.equal(otherDay.items.length, 2);
+  const dinners = dropExtraDinners(items).filter((i) => /dinner/i.test(i.title));
+  assert.equal(dinners.length, 1);
+  assert.equal(dinners[0].title, "Dinner by the Acropolis");
+});
+
+test("skeleton asks for a travel mode and refuses a long day trip", () => {
+  const prompt = buildSkeletonSystemPrompt({ dayCount: 14, pace: "balanced" });
+  assert.match(prompt, /ferry/);
+  assert.match(prompt, /never train/);
+  assert.match(prompt, /2 hours each way/);
+  const schema = buildSkeletonSchema();
+  assert.deepEqual(schema.properties.days.items.required, ["city"]);
+  assert.equal(schema.properties.days.items.properties.arriveBy.enum, undefined);
 });
 
 test("10 days Rome Dec 22-31 is an exact dated trip", () => {
@@ -739,8 +825,11 @@ test("handler: multi-city skeleton assigns a stay per city, a travel leg, and pe
   const seville = res.payload.items.find((i) => i.title === "Hotel Seville");
   assert.match(madrid.notes, /^Base for days 1-3\.$/);
   assert.match(seville.notes, /^Base for days 4-6\.$/);
-  const travel = res.payload.items.filter((i) => /^(?:Train|Drive|Flight) to /.test(i.title) || i.kind === "flight");
-  assert.deepEqual(travel.map((t) => t.title), ["Train to Seville"]);
+  const travel = res.payload.items.filter((i) => /^(?:Train|Bus|Drive|Flight|Ferry|Travel) to /.test(i.title) || i.kind === "flight");
+  assert.deepEqual(travel.map((t) => t.title), ["Travel to Seville", "Travel to Barcelona", "Travel to Seville"]);
+  assert.equal(travel[0].dayIndex, 3);
+  assert.equal(travel[1].dayIndex, 5);
+  assert.equal(travel[2].dayIndex, 5);
   assert.ok(travel.every((t) => t.kind === "activity" && t.category === "other"));
   assert.equal(travel[0].startTime, "08:00");
   assert.equal(travel[0].endTime, "10:00");
@@ -757,6 +846,15 @@ test("handler: multi-city skeleton assigns a stay per city, a travel leg, and pe
   assert.deepEqual(firstMsg.days.map((d) => d.anchors[0]), ["Prado", "Retiro", "Plaza Mayor"]);
   assert.deepEqual(firstMsg.hotelsRequested, [{ dayIndex: 0, city: "Madrid" }]);
   assert.deepEqual(secondMsg.hotelsRequested, [{ dayIndex: 3, city: "Seville" }]);
+  assert.match(firstMsg.days[1].requirements, /At least 3 timed stops/);
+  assert.match(firstMsg.days[1].requirements, /Exactly one lunch/);
+  assert.match(firstMsg.days[1].requirements, /exactly one dinner/i);
+  assert.match(firstMsg.days[0].requirements, /Lunch is optional/);
+  assert.match(firstMsg.days[0].requirements, /named hotel/);
+  const dayProps = calls[0].body.generationConfig.responseSchema.properties.days.items.properties;
+  assert.ok(dayProps.arriveBy);
+  assert.ok(dayProps.dayTrip);
+  assert.equal(calls[0].body.generationConfig.responseSchema.properties.days.items.required.includes("arriveBy"), false);
 });
 
 test("handler: too many bases re-prompts the skeleton once", async () => {

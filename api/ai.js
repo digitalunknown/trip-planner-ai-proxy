@@ -31,6 +31,8 @@ import {
   dedupeStops,
   cleanMixedScriptTitle,
   shiftStopsAfterTravel,
+  addDayTripTravel,
+  dropExtraDinners,
 } from "../lib/createTripPipeline.js";
 /**
  * TripStacks AI backend — POST /api/ai
@@ -3376,15 +3378,17 @@ export default async function handler(req, res) {
       // Same venue written by two parallel chunks (or twice in one call) is dropped
       // here. The refill below replaces the stop the duplicate took with it.
       const deduped = dedupeStops(cleanedItems);
-      cleanedItems = deduped.items;
+      cleanedItems = dropExtraDinners(deduped.items);
+      cleanedItems = addDayTripTravel(cleanedItems, firstCall?.dayPlans || null);
       let validation = tripIntent
         ? validateAgainstIntent(cleanedItems, tripIntent, dayCount)
         : null;
       const shortDays = validation
         ? [...new Set([...validation.emptyDays, ...validation.thinDays, ...(validation.mealDays || [])])].sort((a, b) => a - b)
         : [];
-      // Repair empty days, days under the per-day minimum, and full balanced/packed
-      // days missing lunch or dinner. One targeted call, not a full re-plan.
+      // One parallel batch for days that are empty, under the stop minimum, or
+      // missing a meal on a full stationary day. A missing lunch on an arrival
+      // or departure day is not sent back to the model.
       if (shortDays.length > 0 && remainingMs() >= 12_000) {
         try {
           const hotelTitle = cleanedItems.find(
