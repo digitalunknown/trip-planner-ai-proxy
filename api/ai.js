@@ -23,6 +23,8 @@ import {
   continentOnlyAsk,
   modeFromAsk,
   asksForRoadTrip,
+  asksForIslandHop,
+  requestedRoutePlaces,
   isPlaceDiscoveryAsk,
   isUnparseableAsk,
 } from "../lib/tripIntent.js";
@@ -43,6 +45,10 @@ import {
   dropOneNightHotels,
   applyScheduleConstraints,
   repairMealCategories,
+  dropOffBaseStops,
+  ensureBaseLegs,
+  alignHotelTitles,
+  ensureHotelCoverage,
   isPlaceholderStay,
   isPlaceholderDestination,
   trustHolidayGuess,
@@ -3036,15 +3042,19 @@ export default async function handler(req, res) {
             pace: tripIntent?.pace,
             holidayPhrase: tripIntent?.holidayPhrase || "",
             roadTrip: asksForRoadTrip(plannedAsk),
+            oneNightBases: asksForIslandHop(plannedAsk),
           }),
           chunkSystem,
           ask: plannedAsk,
           namedStay,
           modeHint: modeFromAsk(plannedAsk),
           roadTrip: asksForRoadTrip(plannedAsk),
+          oneNightBases: asksForIslandHop(plannedAsk),
+          routePlaces: requestedRoutePlaces(plannedAsk),
+          statedDuration: Boolean(tripIntent?.days >= 2 && tripIntent?.daysSource && tripIntent.daysSource !== "holiday"),
           schedule: tripIntent?.schedule || null,
           acceptHolidayDates: Boolean(tripIntent?.holidayPhrase),
-          hasBudget: () => remainingMs() >= 12_000,
+          hasBudget: () => remainingMs() >= 18_000,
           log: (e) => console.log(JSON.stringify(e)),
         });
         if (chunked.ok) firstCall = chunked;
@@ -3418,27 +3428,36 @@ export default async function handler(req, res) {
       // N+1 days (or N-1) for "N days"; trim/extend them to the asked length. Dates
       // the user typed are never touched.
       if (tripIntent?.holidayPhrase && !tripIntent.startDate) {
+        const statedLength = tripIntent.days >= 2 && tripIntent.daysSource && tripIntent.daysSource !== "holiday";
         const guess = firstCall.holidayGuess || {
           start: result.trip?.startDate,
           end: result.trip?.endDate,
           confidence: result.trip?.holidayConfidence,
         };
-        if (firstCall.holidayUnsure || !trustHolidayGuess(guess)) {
-          const unsure = { ...tripIntent, holidayUnsure: true };
-          const questions = buildClarification({ intent: unsure, destination, text: askText });
-          return res.status(200).json({
-            mode: "clarify",
-            questions,
-            partialIntent: partialIntentView(unsure, destination),
-          });
-        }
-        trip.isDatesSet = true;
-        trip.startDate = guess.start;
-        trip.endDate = guess.end;
-        trip.unscheduledDaysCount = 0;
+        // A place and a length already decide the trip. Dates stay unset
+        // unless the model is sure and the user did not state a length.
         tripIntent.holiday = tripIntent.holiday || tripIntent.holidayPhrase;
-        tripIntent.datesAssumed = true;
-        tripIntent.datesSource = tripIntent.datesSource || "holiday";
+        if (!statedLength && trustHolidayGuess(guess)) {
+          trip.isDatesSet = true;
+          trip.startDate = guess.start;
+          trip.endDate = guess.end;
+          trip.unscheduledDaysCount = 0;
+          tripIntent.datesAssumed = true;
+          tripIntent.datesSource = tripIntent.datesSource || "holiday";
+        }
+      }
+      // A named length with no dates is the whole request. Do not keep a
+      // calendar the model invented, and do not stop to ask for one.
+      if (
+        tripIntent?.days >= 2 &&
+        tripIntent.daysSource &&
+        tripIntent.daysSource !== "holiday" &&
+        !tripIntent.startDate
+      ) {
+        trip.isDatesSet = false;
+        trip.startDate = null;
+        trip.endDate = null;
+        trip.unscheduledDaysCount = tripIntent.days;
       }
       if (isPlaceholderDestination(trip.destination) || isUnparseableAsk(askText)) {
         const questions = buildClarification({
@@ -3478,11 +3497,16 @@ export default async function handler(req, res) {
       // here. The refill below replaces the stop the duplicate took with it.
       const deduped = dedupeStops(cleanedItems);
       const roadTrip = asksForRoadTrip(plannedAsk);
+      const keepOneNights = roadTrip || asksForIslandHop(plannedAsk);
       cleanedItems = repairMealCategories(deduped.items);
       cleanedItems = dropExtraLunches(dropExtraDinners(cleanedItems));
       cleanedItems = dropStrayHotels(cleanedItems, firstCall?.dayPlans || null, dayCount);
-      cleanedItems = dropOneNightHotels(cleanedItems, dayCount, { keepOneNights: roadTrip });
+      cleanedItems = dropOneNightHotels(cleanedItems, dayCount, { keepOneNights });
       cleanedItems = addDayTripTravel(cleanedItems, firstCall?.dayPlans || null, {
+        modeHint: modeFromAsk(plannedAsk),
+      });
+      cleanedItems = dropOffBaseStops(cleanedItems, firstCall?.dayPlans || null);
+      cleanedItems = ensureBaseLegs(cleanedItems, firstCall?.dayPlans || null, {
         modeHint: modeFromAsk(plannedAsk),
       });
       cleanedItems = applyScheduleConstraints(cleanedItems, tripIntent?.schedule);
@@ -3495,7 +3519,7 @@ export default async function handler(req, res) {
       // One parallel batch for days that are empty, under the stop minimum, or
       // missing a meal on a full day. A missing lunch on the first or last day
       // is not sent back to the model. A middle day that changes city is a full day.
-      if (shortDays.length > 0 && remainingMs() >= 12_000) {
+      if (shortDays.length > 0 && Date.now() - startedAt < 12_000 && remainingMs() >= 18_000) {
         try {
           const hotelTitle = cleanedItems.find(
             (i) => i.kind === "activity" && safeString(i.category).toLowerCase() === "hotel"
@@ -3524,7 +3548,11 @@ export default async function handler(req, res) {
             cleanedItems = repairMealCategories(dedupeStops([...cleanedItems, ...extra]).items);
             cleanedItems = dropExtraLunches(dropExtraDinners(cleanedItems));
             cleanedItems = dropStrayHotels(cleanedItems, firstCall?.dayPlans || null, dayCount);
-            cleanedItems = dropOneNightHotels(cleanedItems, dayCount, { keepOneNights: roadTrip });
+            cleanedItems = dropOneNightHotels(cleanedItems, dayCount, { keepOneNights });
+            cleanedItems = dropOffBaseStops(cleanedItems, firstCall?.dayPlans || null);
+            cleanedItems = ensureBaseLegs(cleanedItems, firstCall?.dayPlans || null, {
+              modeHint: modeFromAsk(plannedAsk),
+            });
             cleanedItems = applyScheduleConstraints(cleanedItems, tripIntent?.schedule);
             validation = validateAgainstIntent(cleanedItems, tripIntent, dayCount);
           }
@@ -3548,6 +3576,8 @@ export default async function handler(req, res) {
       cleanedItems = layoutItinerary(cleanedItems);
       cleanedItems = repairMealCategories(cleanedItems);
       cleanedItems = applyScheduleConstraints(cleanedItems, tripIntent?.schedule);
+      cleanedItems = alignHotelTitles(cleanedItems, firstCall?.dayPlans || null);
+      cleanedItems = ensureHotelCoverage(cleanedItems, dayCount);
       cleanedItems = cleanedItems.filter((item) => {
         if (isPlaceholderDestination(item?.title)) return false;
         const cat = safeString(item?.category).toLowerCase();

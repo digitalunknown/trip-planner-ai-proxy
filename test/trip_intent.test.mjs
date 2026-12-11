@@ -28,6 +28,8 @@ import {
   inferScheduleConstraints,
   easterSundayMs,
   resolveComputableHoliday,
+  requestedRoutePlaces,
+  asksForIslandHop,
 } from "../lib/tripIntent.js";
 import {
   dedupeStops,
@@ -47,6 +49,11 @@ import {
   dropOneNightHotels,
   trustHolidayGuess,
   isPlaceholderDestination,
+  ensureRequestedPlaces,
+  dropOffBaseStops,
+  ensureBaseLegs,
+  alignHotelTitles,
+  ensureHotelCoverage,
   buildSkeletonSystemPrompt,
   buildSkeletonSchema,
   minNightsPerBase,
@@ -455,7 +462,7 @@ test("placeholder stays and missing meals fail satisfied; a named hotel with bot
 test("a far anchor gets an outbound and a return; a nearby stop does not", () => {
   const hotel = { kind: "activity", category: "hotel", dayIndex: 0, title: "Hotel Alfonso", location: "Seville", latitude: 37.39, longitude: -5.99 };
   const near = { kind: "activity", category: "attraction", dayIndex: 6, title: "Alcazar", latitude: 37.383, longitude: -5.991, startTime: "10:00", endTime: "12:00" };
-  const far = { kind: "activity", category: "attraction", dayIndex: 6, title: "Alhambra", location: "Granada", latitude: 37.177, longitude: -3.588, startTime: "11:00", endTime: "13:00" };
+  const far = { kind: "activity", category: "attraction", dayIndex: 6, title: "Alhambra", location: "Granada", latitude: 37.39, longitude: -4.85, startTime: "11:00", endTime: "13:00" };
   const lunch = { kind: "activity", category: "restaurant", dayIndex: 6, title: "Lunch", startTime: "12:30", endTime: "13:30" };
   const dinner = { kind: "activity", category: "restaurant", dayIndex: 6, title: "Dinner", startTime: "19:30", endTime: "21:00" };
   const plans = Array.from({ length: 7 }, () => ({ city: "Seville", anchors: [] }));
@@ -688,9 +695,10 @@ test("handler: explicit 10 days Rome Dec 22-31 is one itinerary of exactly 10 da
   assert.notEqual(res.payload.mode, "clarify");
   assert.equal(res.payload.routing.isRecommendation, false);
   assert.equal(res.payload.routing.deliverable, "full_itinerary");
-  assert.deepEqual(calls.map((c) => c.kind), ["skeleton", "chunk", "chunk"]);
-  assert.deepEqual(calls[1].days, [0, 1, 2, 3, 4]);
-  assert.deepEqual(calls[2].days, [5, 6, 7, 8, 9]);
+  assert.deepEqual(calls.map((c) => c.kind), ["skeleton", "chunk", "chunk", "chunk"]);
+  assert.deepEqual(calls[1].days, [0, 1, 2, 3]);
+  assert.deepEqual(calls[2].days, [4, 5, 6]);
+  assert.deepEqual(calls[3].days, [7, 8, 9]);
   assert.equal(calls[0].body.generationConfig.thinkingConfig.thinkingLevel, "minimal");
   assert.equal(calls[0].body.generationConfig.maxOutputTokens, 1024);
   const skProps = Object.keys(calls[0].body.generationConfig.responseSchema.properties);
@@ -1420,4 +1428,115 @@ test("mid-trip one-night hotels fold unless the ask is a road trip", () => {
   const merged = mergeShortBases(cities.map((city) => ({ city, anchors: [] })));
   assert.equal(merged.filter((day) => day.city === "Bram").length, 0);
   assert.equal(merged.filter((day) => day.city === "Calder").length, 0);
+});
+
+test("a clarify question never treats a prompt fragment as a holiday, and fuzzy lengths parse", () => {
+  assert.equal(inferDays("10 dys in bram").days, 10);
+  assert.equal(inferDays("a week and a half in bram").days, 10);
+  assert.equal(inferDays("a week and half in bram").days, 10);
+  const prompts = [
+    "a week and a half in bram",
+    "10 dys in bram",
+    "4 days in bram for snorkeling",
+    "meetings all day in bram for 5 days",
+    "plan 6 days in bram, half the time outdoors",
+    "a food tour in bram for 4 days",
+  ];
+  for (const text of prompts) {
+    const intent = extractTripIntent(text, TODAY);
+    assert.equal(intent.holidayPhrase, null, text);
+    assert.ok(intent.days >= 2, text);
+    assert.equal(intent.startDate, null, text);
+    const questions = buildClarification({ intent, destination: inferDestination(text) || "bram", text });
+    assert.equal(questions.some((q) => q.id === "holiday"), false, text);
+    for (const q of questions) {
+      assert.doesNotMatch(q.prompt, /what dates should i use for/i, text);
+      for (const token of text.toLowerCase().split(/\W+/).filter((word) => word.length >= 4)) {
+        if (/\b(?:bram|days|week|half|tour|food|plan|time)\b/.test(token)) continue;
+        assert.equal(q.prompt.toLowerCase().includes(token), false, `${text} -> ${q.prompt}`);
+      }
+    }
+  }
+  const span = extractTripIntent("from the 28th of march until april 2 in bram", TODAY);
+  assert.equal(span.startDate, "2027-03-28");
+  assert.equal(span.endDate, "2027-04-02");
+  assert.equal(span.days, 6);
+  const answered = extractTripIntent("10 days in bram for the holidays", TODAY, null, { holiday: "christmas" });
+  assert.equal(answered.days, 10);
+  const start = Date.parse(`${answered.startDate}T00:00:00.000Z`);
+  const end = Date.parse(`${answered.endDate}T00:00:00.000Z`);
+  assert.equal(Math.round((end - start) / 86400000) + 1, 10);
+});
+
+test("day-trip mode comes from the model, and errands or far sights are not drives", () => {
+  const boat = planTravelLeg(
+    "Quay",
+    "Atoll",
+    { latitude: 4.0, longitude: 73.0 },
+    { latitude: 4.3, longitude: 73.2 },
+    { purpose: "dayTrip", mode: "boat" }
+  );
+  assert.equal(boat.mode, "ferry");
+  const tooFar = planTravelLeg(
+    "Base",
+    "Ridge",
+    { latitude: 41.0, longitude: 12.0 },
+    { latitude: 43.2, longitude: 12.0 },
+    { purpose: "dayTrip", mode: "drive" }
+  );
+  assert.equal(tooFar, null);
+  const coffee = addDayTripTravel(
+    [
+      { kind: "activity", category: "hotel", dayIndex: 0, title: "Inn", location: "Bram", latitude: 41.0, longitude: 12.0 },
+      { kind: "activity", category: "cafe", dayIndex: 0, title: "Morning coffee", location: "Bram", latitude: 41.25, longitude: 12.0 },
+    ],
+    [{ city: "Bram", dayTrip: "coffee", dayTripBy: "drive" }]
+  );
+  assert.equal(coffee.some((item) => / to /.test(item.title)), false);
+});
+
+test("hotels survive folding, titles match the address, and every listed place is a base", () => {
+  const plans = Array.from({ length: 6 }, () => ({ city: "Bram" }));
+  const kept = dropStrayHotels(
+    [
+      { kind: "activity", category: "hotel", dayIndex: 0, title: "Stay in Bram", location: "Bram" },
+      { kind: "activity", category: "hotel", dayIndex: 2, title: "Grand Hotel", location: "1 Road, Bram" },
+    ],
+    plans,
+    6
+  );
+  assert.ok(kept.some((item) => item.title === "Grand Hotel" && item.dayIndex === 0));
+  const covered = ensureHotelCoverage(
+    [{ kind: "activity", category: "hotel", dayIndex: 3, title: "Grand Hotel", location: "1 Road, Bram" }],
+    6
+  );
+  assert.equal(covered.find((item) => item.category === "hotel").dayIndex, 0);
+  const aligned = alignHotelTitles(
+    [{ kind: "activity", category: "hotel", dayIndex: 0, title: "Grand Calder Hotel", location: "1 Road, Bram" }],
+    [{ city: "Bram" }, { city: "Calder" }]
+  );
+  assert.equal(aligned[0].title, "Grand Hotel");
+  const route = requestedRoutePlaces("3 weeks through bram, calder, and denn");
+  assert.deepEqual(route.map((place) => place.toLowerCase()), ["bram", "calder", "denn"]);
+  const placed = ensureRequestedPlaces(
+    Array.from({ length: 12 }, () => ({ city: "Bram", anchors: [] })),
+    route
+  );
+  assert.ok(placed.filter((day) => day.city.toLowerCase() === "calder").length >= 2);
+  assert.ok(placed.filter((day) => day.city.toLowerCase() === "denn").length >= 2);
+  const off = dropOffBaseStops(
+    [
+      { kind: "activity", category: "hotel", dayIndex: 0, title: "Inn", latitude: 41, longitude: 12 },
+      { kind: "activity", category: "museum", dayIndex: 3, title: "Far museum", location: "Denn", latitude: 48, longitude: 12 },
+    ],
+    [{ city: "Bram" }, { city: "Bram" }, { city: "Bram" }, { city: "Bram" }]
+  );
+  assert.equal(off.some((item) => item.title === "Far museum"), false);
+  const legs = ensureBaseLegs(
+    [{ kind: "activity", category: "hotel", dayIndex: 0, title: "Inn Bram" }],
+    [{ city: "Bram" }, { city: "Bram" }, { city: "Calder", arriveBy: "train" }]
+  );
+  assert.ok(legs.some((item) => item.title === "Train to Calder"));
+  assert.equal(asksForIslandHop("island hop for a week"), true);
+  assert.equal(asksForIslandHop("a week in bram"), false);
 });
