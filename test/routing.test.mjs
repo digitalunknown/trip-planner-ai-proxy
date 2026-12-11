@@ -59,6 +59,44 @@ test("a holiday or duration alone never forces an itinerary", () => {
   assert.notEqual(p.deliverable, DELIVERABLES.FULL_ITINERARY);
 });
 
+test("requireItinerary does not override discovery or a food list", () => {
+  const discovery = resolveAskPlan({
+    mode: "create_trip",
+    text: "where should we go for the holidays, 10 days",
+    tripContext: {},
+    origin: null,
+    requireItinerary: true,
+  });
+  assert.equal(discovery.deliverable, DELIVERABLES.DESTINATIONS);
+  assert.equal(discovery.isRecommendation, true);
+  const food = resolveAskPlan({
+    mode: "create_trip",
+    text: "best street food in Bangkok",
+    tripContext: {},
+    origin: null,
+    requireItinerary: true,
+  });
+  assert.equal(food.deliverable, DELIVERABLES.RESTAURANTS);
+  assert.equal(food.isRecommendation, true);
+  const trip = resolveAskPlan({
+    mode: "create_trip",
+    text: "10 days Rome Dec 22-31",
+    tripContext: {},
+    origin: null,
+    requireItinerary: true,
+  });
+  assert.equal(trip.deliverable, DELIVERABLES.FULL_ITINERARY);
+  assert.equal(trip.isRecommendation, false);
+  const italy = resolveAskPlan({
+    mode: "create_trip",
+    text: "10 days in Italy over the holidays, we love food",
+    tripContext: {},
+    origin: null,
+  });
+  assert.equal(italy.deliverable, DELIVERABLES.FULL_ITINERARY);
+  assert.equal(italy.isRecommendation, false);
+});
+
 test("\"near me\" with no coordinates asks instead of guessing", () => {
   const p = plan("cool spots within 3 hours of me");
   assert.equal(p.needsOrigin, true);

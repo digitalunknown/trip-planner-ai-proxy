@@ -14,6 +14,11 @@ import {
   validateAgainstIntent,
   repairTripDates,
   minStopsPerDay,
+  readClarificationAnswers,
+  resolvedDestination,
+  buildClarification,
+  partialIntentView,
+  clarificationPromptNote,
 } from "../lib/tripIntent.js";
 import {
   CHUNK_MIN_DAYS,
@@ -50,7 +55,11 @@ const DEFAULT_THINKING_LEVELS = {
   recommendations: "low",
   // Measured Dec 10 2026: medium thinking spent 1.9–3.1k tokens (~8–12 s) before
   // a single item was written. The schema and prompt already carry the structure,
-  // so a full trip drops to "low"; per-call overrides still win (see below).
+  // so a full trip drops to "low".
+  // Compare medium vs low with the existing server switch GEMINI_THINKING_LEVELS_JSON,
+  // e.g. {"create_trip":"medium"}. There is no client per-request thinking field.
+  // That override applies to the single-call path. Skeleton and day-chunk calls
+  // stay pinned to low in lib/createTripPipeline.js.
   create_trip: "low",
 };
 
@@ -1243,7 +1252,7 @@ function detectDeliverable(text) {
  * 1. geoScope — is a destination named, or is this a search around a point?
  * 2. deliverable — a full itinerary, or just one kind of recommendation?
  */
-function resolveAskPlan({ mode, text, tripContext, origin, requireItinerary = false }) {
+function resolveAskPlan({ mode, text, tripContext, origin }) {
   const raw = safeString(text);
   const radius = parseTravelRadius(raw);
   // Internal refill prompts state their intent outright ("Intent=full_itinerary").
@@ -1301,18 +1310,6 @@ function resolveAskPlan({ mode, text, tripContext, origin, requireItinerary = fa
     deliverable = DELIVERABLES.FULL_ITINERARY;
   } else {
     deliverable = null;
-  }
-
-  // Plan Trip always means a day-by-day itinerary. The client says so with
-  // requireItinerary; "where should we go for the holidays, 10 days" then picks
-  // ONE destination instead of returning a list of destinations. A search
-  // around the user's own location stays discovery (it has no destination to plan).
-  if (
-    mode === "create_trip" &&
-    requireItinerary &&
-    geoScope !== "origin_radius"
-  ) {
-    deliverable = DELIVERABLES.FULL_ITINERARY;
   }
 
   // Searching around a point with no named destination is discovery, not a trip.
@@ -2360,12 +2357,15 @@ export default async function handler(req, res) {
     // whether they want a planned trip or just a list of picks. The requested
     // mode reflects which sheet was opened, which is not always the real ask.
     const origin = resolveOrigin(body, tripContext);
+    // body.requireItinerary is accepted for older clients and ignored for routing.
+    // Intent wins: "where should we go" stays destination ideas, a food or stays
+    // list stays that list, and a trip that names a destination is an itinerary
+    // with or without the flag.
     const askPlan = resolveAskPlan({
       mode,
       text: askText,
       tripContext,
       origin,
-      requireItinerary: body?.requireItinerary === true,
     });
     const isRecommendation = askPlan.isRecommendation;
     // Only create_trip needs rerouting: it is the mode that turns a discovery ask
@@ -2483,19 +2483,43 @@ export default async function handler(req, res) {
     }
 
     // What the user literally asked for (length, dates or holiday, pace), read once
-    // from their own words and enforced below. Explicit dates win; a holiday
-    // phrase ("for the holidays") becomes an ASSUMED date window, flagged to the app.
+    // from their own words. A specific holiday becomes an assumed window. A generic
+    // "the holidays", a plan with no destination, or a day count that disagrees
+    // with explicit dates is a clarify response — we do not guess.
+    // Discovery ("where should we go") is not a plan, so it is not asked to clarify.
+    const clarificationAnswers =
+      mode === "create_trip" ? readClarificationAnswers(body?.clarificationAnswers) : null;
     const explicitRange =
       mode === "create_trip" && !usesRecommendationPrompt
-        ? extractTripDateRangeFromText(rawUserText, referenceDate)
+        ? extractTripDateRangeFromText(askText, referenceDate)
         : null;
     const tripIntent =
       mode === "create_trip" && !usesRecommendationPrompt
-        ? extractTripIntent(askText, referenceDate, explicitRange)
+        ? extractTripIntent(askText, referenceDate, explicitRange, clarificationAnswers)
         : null;
-    const extractedDates = explicitRange
-      ? explicitRange
-      : tripIntent?.startDate && tripIntent?.endDate
+    const destination =
+      tripIntent
+        ? resolvedDestination(askText, clarificationAnswers, tripContext?.destination)
+        : null;
+    if (tripIntent) {
+      const questions = buildClarification({ intent: tripIntent, destination });
+      if (questions.length) {
+        console.log(
+          JSON.stringify({
+            event: "clarify",
+            ids: questions.map((q) => q.id),
+            rawPreview: askText.slice(0, 180),
+          })
+        );
+        return res.status(200).json({
+          mode: "clarify",
+          questions,
+          partialIntent: partialIntentView(tripIntent, destination),
+        });
+      }
+    }
+    const extractedDates =
+      tripIntent?.startDate && tripIntent?.endDate
         ? {
             startDate: tripIntent.startDate,
             endDate: tripIntent.endDate,
@@ -2503,7 +2527,8 @@ export default async function handler(req, res) {
             assumed: tripIntent.datesAssumed,
             holiday: tripIntent.holiday,
           }
-        : null;
+        : explicitRange;
+    const plannedAsk = `${askText}${clarificationPromptNote(clarificationAnswers)}`;
 
     // Recommendation asks must never get itinerary-shaped prose appended —
     // that is what turned "find cool spots" into a packed day-by-day plan.
@@ -2513,7 +2538,7 @@ export default async function handler(req, res) {
     const text = usesRecommendationPrompt
       ? enforceRecommendationAsk(askText, askPlan, recommendationCount)
       : mode === "create_trip"
-        ? enforceCreateTripDays(rawUserText, referenceDate, extractedDates, tripIntent)
+        ? enforceCreateTripDays(plannedAsk, referenceDate, extractedDates, tripIntent)
         : enforceItemCount(rawUserText, mode, askPlan);
 
     // Structural item floors (schema minItems), not just prose.
@@ -2855,7 +2880,7 @@ export default async function handler(req, res) {
         const chunkBase = {
           ...userMessage,
           text:
-            `${askText}\n\nThis is a ${chunkDayCount}-day trip (exactly ${chunkDayCount} days). ` +
+            `${plannedAsk}\n\nThis is a ${chunkDayCount}-day trip (exactly ${chunkDayCount} days). ` +
             (extractedDates
               ? `HARD DATES: isDatesSet=true, startDate="${extractedDates.startDate}", endDate="${extractedDates.endDate}", unscheduledDaysCount=0.`
               : `Today is ${toISODateOnly(referenceDate)}. isDatesSet=false, unscheduledDaysCount=${chunkDayCount}.`) +
@@ -2873,7 +2898,7 @@ export default async function handler(req, res) {
           stopsGuide,
           skeletonSystem: buildSkeletonSystemPrompt({ dayCount: chunkDayCount }),
           chunkSystem,
-          ask: askText,
+          ask: plannedAsk,
           hasBudget: () => remainingMs() >= 12_000,
           log: (e) => console.log(JSON.stringify(e)),
         });
@@ -3281,7 +3306,7 @@ export default async function handler(req, res) {
           )?.title;
           const filled = await fillDays({
             callGemini,
-            userMessage: { ...userMessage, text: askText },
+            userMessage: { ...userMessage, text: plannedAsk },
             trip,
             hotelTitle,
             emptyDays: validation.emptyDays,
@@ -3290,7 +3315,7 @@ export default async function handler(req, res) {
             pace: tripIntent.pace,
             travelers: tripIntent.travelers,
             chunkSystem,
-            ask: askText,
+            ask: plannedAsk,
             avoidTitles: cleanedItems.map((i) => i.title),
           });
           const extra = filled.map((item) => sanitizeItem(item, "create_trip")).filter(Boolean);

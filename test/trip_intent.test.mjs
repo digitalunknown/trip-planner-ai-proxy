@@ -8,8 +8,12 @@ process.env.GEMINI_API_KEY = "test-key";
 import {
   extractTripIntent,
   inferDays,
+  inferDestination,
   validateAgainstIntent,
   repairTripDates,
+  buildClarification,
+  readClarificationAnswers,
+  resolvedDestination,
 } from "../lib/tripIntent.js";
 
 const handler = (await import("../api/ai.js")).default;
@@ -33,13 +37,101 @@ test("duration phrases", () => {
   for (const [text, days] of cases) assert.equal(inferDays(text).days, days, text);
 });
 
-test("the holidays resolve to a late-December window and are flagged assumed", () => {
-  const i = extractTripIntent("I want a 10 day trip for the holidays", TODAY);
+test("generic holidays are a question, not a guessed window", () => {
+  const text = "I want a 10 day trip for the holidays";
+  const i = extractTripIntent(text, TODAY);
+  assert.equal(i.days, 10);
+  assert.equal(i.startDate, null);
+  assert.equal(i.holidayAmbiguous, true);
+  assert.equal(i.datesAssumed, false);
+  const questions = buildClarification({ intent: i, destination: inferDestination(text) });
+  assert.deepEqual(questions.map((q) => q.id), ["destination", "holiday"]);
+  assert.ok(questions.length <= 2);
+  for (const q of questions) {
+    assert.ok(q.prompt);
+    assert.ok(Array.isArray(q.options));
+    assert.equal(typeof q.allowsCustom, "boolean");
+  }
+  const holiday = questions.find((q) => q.id === "holiday");
+  assert.ok(holiday.options.some((o) => o.value === "christmas"));
+  assert.ok(holiday.options.some((o) => o.value === "thanksgiving"));
+});
+
+test("a holiday answer and a destination answer clear the questions", () => {
+  const text = "I want a 10 day trip for the holidays";
+  const answers = readClarificationAnswers({ holiday: "late_december", destination: "Lisbon" });
+  const i = extractTripIntent(text, TODAY, null, answers);
+  assert.equal(i.holidayAmbiguous, false);
+  assert.equal(i.datesAssumed, true);
+  assert.equal(i.holiday, "Late December");
+  assert.equal(i.startDate, "2026-12-22");
+  assert.equal(i.endDate, "2026-12-31");
+  assert.equal(i.days, 10);
+  const dest = resolvedDestination(text, answers);
+  assert.equal(dest, "Lisbon");
+  assert.equal(buildClarification({ intent: i, destination: dest }).length, 0);
+});
+
+test("a named holiday with a destination is not a question", () => {
+  const text = "Plan a week in Vienna for Christmas";
+  const i = extractTripIntent(text, TODAY);
+  assert.equal(i.holidayAmbiguous, false);
+  assert.equal(i.holiday, "Christmas");
+  assert.equal(i.datesAssumed, true);
+  assert.equal(i.days, 7);
+  assert.equal(inferDestination(text), "Vienna");
+  assert.equal(buildClarification({ intent: i, destination: inferDestination(text) }).length, 0);
+});
+
+test("stated days that disagree with a date range ask which to use", () => {
+  const text = "5 days in Rome from Dec 23-30";
+  const i = extractTripIntent(text, TODAY);
+  assert.equal(i.lengthConflict.stated, 5);
+  assert.equal(i.lengthConflict.span, 8);
+  assert.equal(inferDestination(text), "Rome");
+  assert.deepEqual(
+    buildClarification({ intent: i, destination: "Rome" }).map((q) => q.id),
+    ["length"]
+  );
+  const useDates = extractTripIntent(text, TODAY, null, { length: "use_dates" });
+  assert.equal(useDates.lengthConflict, null);
+  assert.equal(useDates.days, 8);
+  assert.equal(useDates.endDate, "2026-12-30");
+  const useLength = extractTripIntent(text, TODAY, null, { length: "use_length" });
+  assert.equal(useLength.days, 5);
+  assert.equal(useLength.startDate, "2026-12-23");
+  assert.equal(useLength.endDate, "2026-12-27");
+});
+
+test("eval prompts: Italy over the holidays asks which holiday; somewhere warm has no destination", () => {
+  const italy = "10 days in Italy over the holidays, we love food";
+  const italyIntent = extractTripIntent(italy, TODAY);
+  assert.equal(inferDestination(italy), "Italy");
+  assert.equal(italyIntent.holidayAmbiguous, true);
+  assert.deepEqual(
+    buildClarification({ intent: italyIntent, destination: "Italy" }).map((q) => q.id),
+    ["holiday"]
+  );
+  const warm = "I want a 10 day trip for the holidays, somewhere warm";
+  const warmIntent = extractTripIntent(warm, TODAY);
+  assert.equal(inferDestination(warm), null);
+  assert.deepEqual(
+    buildClarification({ intent: warmIntent, destination: null }).map((q) => q.id),
+    ["destination", "holiday"]
+  );
+});
+
+test("10 days Rome Dec 22-31 is an exact dated trip", () => {
+  const text = "10 days Rome Dec 22-31";
+  const i = extractTripIntent(text, TODAY);
+  assert.equal(inferDestination(text), "Rome");
   assert.equal(i.days, 10);
   assert.equal(i.startDate, "2026-12-22");
   assert.equal(i.endDate, "2026-12-31");
-  assert.equal(i.datesAssumed, true);
-  assert.equal(i.holiday, "the holidays");
+  assert.equal(i.datesAssumed, false);
+  assert.equal(i.lengthConflict, null);
+  assert.equal(i.holidayAmbiguous, false);
+  assert.equal(buildClarification({ intent: i, destination: "Rome" }).length, 0);
 });
 
 test("explicit dates are never marked assumed; short ranges parse", () => {
@@ -163,20 +255,24 @@ const SKELETON = (days, extra = {}) => ({
   ...extra,
 });
 
-test("handler: 10 days = skeleton + 2 parallel chunks; dates trimmed to 10; flagged assumed; compact items", async () => {
+test("handler: explicit 10 days Rome Dec 22-31 is one itinerary of exactly 10 days", async () => {
   const calls = stubPipeline({ skeleton: SKELETON(10) });
   const res = makeRes();
-  await handler({ method: "POST", headers: {}, body: { mode: "create_trip", text: "I want a 10 day trip for the holidays" } }, res);
+  await handler({ method: "POST", headers: {}, body: { mode: "create_trip", text: "10 days Rome Dec 22-31" } }, res);
   assert.equal(res.statusCode, 200);
+  assert.notEqual(res.payload.mode, "clarify");
+  assert.equal(res.payload.routing.isRecommendation, false);
+  assert.equal(res.payload.routing.deliverable, "full_itinerary");
   assert.deepEqual(calls.map((c) => c.kind), ["skeleton", "chunk", "chunk"]);
   assert.deepEqual(calls[1].days, [0, 1, 2, 3, 4]);
   assert.deepEqual(calls[2].days, [5, 6, 7, 8, 9]);
   for (const c of calls) assert.equal(c.body.generationConfig.thinkingConfig.thinkingLevel, "low");
   const { trip, tripIntent, items } = res.payload;
   assert.match(trip.startDate, /-12-22$/);
+  assert.match(trip.endDate, /-12-31$/);
   assert.equal((Date.parse(trip.endDate) - Date.parse(trip.startDate)) / 86400000 + 1, 10);
   assert.equal(tripIntent.days, 10);
-  assert.equal(tripIntent.datesAssumed, true);
+  assert.equal(tripIntent.datesAssumed, false);
   assert.equal(tripIntent.satisfied, true);
   // every day 0..9 has 3 stops, hotel on day 0, wire format keeps the old fields
   for (let d = 0; d < 10; d++) {
@@ -226,24 +322,87 @@ test("handler: short trips stay one compact call (no skeleton)", async () => {
   assert.equal(res.payload.trip.unscheduledDaysCount, 3);
 });
 
-test("handler: requireItinerary turns a 'where should we go' ask into an itinerary", async () => {
+test("handler: discovery stays destination ideas even when requireItinerary is set", async () => {
+  const single = {
+    intent: "destination_discovery",
+    clarificationNeeded: false,
+    clarificationPrompt: "",
+    trip: { name: "", destination: "", isDatesSet: false, startDate: null, endDate: null, unscheduledDaysCount: 1, summary: "", confidence: 0.5 },
+    items: [stop(0, "other", "Lisbon", null, null), stop(0, "other", "Seville", null, null)],
+  };
+  for (const requireItinerary of [true, false]) {
+    const calls = stubPipeline({ single });
+    const res = makeRes();
+    await handler(
+      { method: "POST", headers: {}, body: { mode: "create_trip", requireItinerary, text: "where should we go for the holidays, 10 days" } },
+      res
+    );
+    assert.equal(res.statusCode, 200, `requireItinerary=${requireItinerary}`);
+    assert.notEqual(res.payload.mode, "clarify");
+    assert.equal(res.payload.routing.isRecommendation, true);
+    assert.equal(res.payload.routing.deliverable, "destinations");
+    assert.ok(res.payload.items.length >= 1);
+    assert.ok(res.payload.items.every((i) => i.kind === "place"));
+    assert.ok(calls.length >= 1);
+    assert.ok(calls.every((c) => c.kind === "single"));
+  }
+});
+
+test("handler: ambiguous holiday asks instead of guessing, and answers are merged", async () => {
   const calls = stubPipeline({ skeleton: SKELETON(10) });
   const res = makeRes();
   await handler(
-    { method: "POST", headers: {}, body: { mode: "create_trip", requireItinerary: true, text: "where should we go for the holidays, 10 days" } },
+    { method: "POST", headers: {}, body: { mode: "create_trip", text: "I want a 10 day trip for the holidays" } },
     res
   );
   assert.equal(res.statusCode, 200);
-  assert.equal(res.payload.routing.isRecommendation, false);
-  assert.equal(res.payload.routing.deliverable, "full_itinerary");
-  assert.ok(res.payload.items.length > 20);
-  assert.ok(calls.length >= 3);
+  assert.equal(res.payload.mode, "clarify");
+  assert.equal(calls.length, 0);
+  assert.ok(res.payload.questions.length >= 1 && res.payload.questions.length <= 2);
+  assert.deepEqual(res.payload.questions.map((q) => q.id).sort(), ["destination", "holiday"]);
+  assert.equal(res.payload.partialIntent.days, 10);
+  assert.equal(res.payload.partialIntent.destination, null);
+  assert.equal(res.payload.partialIntent.holidayAmbiguous, true);
+
+  const planned = makeRes();
+  const plannedCalls = stubPipeline({ skeleton: SKELETON(10) });
+  await handler(
+    {
+      method: "POST",
+      headers: {},
+      body: {
+        mode: "create_trip",
+        text: "I want a 10 day trip for the holidays",
+        clarificationAnswers: { holiday: "late_december", destination: "Lisbon" },
+      },
+    },
+    planned
+  );
+  assert.equal(planned.statusCode, 200);
+  assert.notEqual(planned.payload.mode, "clarify");
+  assert.equal(planned.payload.routing.deliverable, "full_itinerary");
+  assert.equal(planned.payload.tripIntent.days, 10);
+  assert.equal(planned.payload.tripIntent.datesAssumed, true);
+  assert.match(planned.payload.trip.startDate, /-12-22$/);
+  assert.equal(
+    (Date.parse(planned.payload.trip.endDate) - Date.parse(planned.payload.trip.startDate)) / 86400000 + 1,
+    10
+  );
+  assert.equal(plannedCalls[0].kind, "skeleton");
 });
 
-test("without requireItinerary the discovery ask keeps its old behavior (picks list)", async () => {
-  const calls = stubPipeline({ single: { intent: "destination_discovery", clarificationNeeded: false, clarificationPrompt: "", trip: { name: "", destination: "", isDatesSet: false, startDate: null, endDate: null, unscheduledDaysCount: 1, summary: "", confidence: 0.5 }, items: [stop(0, "other", "Lisbon", null, null)] } });
+test("handler: conflicting length and dates clarify instead of picking one", async () => {
+  const calls = stubPipeline({ skeleton: SKELETON(8) });
   const res = makeRes();
-  await handler({ method: "POST", headers: {}, body: { mode: "create_trip", text: "where should we go for the holidays, 10 days" } }, res);
-  assert.equal(res.payload.routing.isRecommendation, true);
-  assert.ok(calls.length >= 1);
+  await handler(
+    { method: "POST", headers: {}, body: { mode: "create_trip", text: "5 days in Rome from Dec 23-30" } },
+    res
+  );
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.payload.mode, "clarify");
+  assert.equal(calls.length, 0);
+  assert.deepEqual(res.payload.questions.map((q) => q.id), ["length"]);
+  assert.equal(res.payload.partialIntent.destination, "Rome");
+  assert.equal(res.payload.partialIntent.lengthConflict.stated, 5);
+  assert.equal(res.payload.partialIntent.lengthConflict.span, 8);
 });

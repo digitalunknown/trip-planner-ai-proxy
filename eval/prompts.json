@@ -1,0 +1,152 @@
+[
+ {
+  "id": "holiday10",
+  "text": "I want a 10 day trip for the holidays",
+  "days": 10,
+  "expect": "clarify"
+ },
+ {
+  "id": "holiday10_italy",
+  "text": "10 days in Italy over the holidays, we love food",
+  "days": 10,
+  "expect": "clarify"
+ },
+ {
+  "id": "xmas_week",
+  "text": "Plan a week in Vienna for Christmas",
+  "days": 7,
+  "expect": "itinerary"
+ },
+ {
+  "id": "nye_weekend",
+  "text": "New Year's weekend in New York",
+  "days": 3,
+  "expect": "itinerary"
+ },
+ {
+  "id": "explicit_dates",
+  "text": "Plan a trip to Tokyo from December 26 to January 4",
+  "days": 10,
+  "expect": "itinerary"
+ },
+ {
+  "id": "2weeks",
+  "text": "2 weeks in Japan in spring",
+  "days": 14,
+  "expect": "itinerary"
+ },
+ {
+  "id": "longweekend",
+  "text": "Long weekend in Lisbon",
+  "days": 3,
+  "expect": "itinerary"
+ },
+ {
+  "id": "7days_slow",
+  "text": "7 days in Mexico City, slow pace, with a toddler",
+  "days": 7,
+  "expect": "itinerary"
+ },
+ {
+  "id": "12days",
+  "text": "Plan a 12 day trip to Peru",
+  "days": 12,
+  "expect": "itinerary"
+ },
+ {
+  "id": "fortnight",
+  "text": "a fortnight in Greece next summer",
+  "days": 14,
+  "expect": "itinerary"
+ },
+ {
+  "id": "ten_word",
+  "text": "ten days in Thailand in January",
+  "days": 10,
+  "expect": "itinerary"
+ },
+ {
+  "id": "thanksgiving",
+  "text": "Thanksgiving week in San Diego",
+  "days": 7,
+  "expect": "itinerary"
+ },
+ {
+  "id": "nights10",
+  "text": "10 nights in Rome over Christmas",
+  "days": 11,
+  "expect": "itinerary"
+ },
+ {
+  "id": "nights5",
+  "text": "5 nights in Paris",
+  "days": 6,
+  "expect": "itinerary"
+ },
+ {
+  "id": "dec23_30",
+  "text": "Dec 23-30 in Vienna",
+  "days": 8,
+  "expect": "itinerary"
+ },
+ {
+  "id": "xmas_ny",
+  "text": "Christmas to New Year's in Paris",
+  "days": 8,
+  "expect": "itinerary"
+ },
+ {
+  "id": "winterbreak",
+  "text": "winter break in Colorado, 10 days, skiing",
+  "days": 10,
+  "expect": "itinerary"
+ },
+ {
+  "id": "where_holiday",
+  "text": "where should we go for the holidays, 10 days",
+  "days": 10,
+  "expect": "ideas"
+ },
+ {
+  "id": "nodest_holiday",
+  "text": "I want a 10 day trip for the holidays, somewhere warm",
+  "days": 10,
+  "expect": "clarify"
+ },
+ {
+  "id": "14days",
+  "text": "Plan a 14 day trip across Japan",
+  "days": 14,
+  "expect": "itinerary"
+ },
+ {
+  "id": "week_half",
+  "text": "a week and a half in Spain",
+  "days": 10,
+  "expect": "itinerary"
+ },
+ {
+  "id": "slowpace",
+  "text": "10 days in Portugal, relaxed pace, 2 meals and one sight a day",
+  "days": 10,
+  "expect": "itinerary"
+ },
+ {
+  "id": "two_weeks_word",
+  "text": "two weeks in Italy for Christmas",
+  "days": 14,
+  "expect": "itinerary"
+ },
+ {
+  "id": "3to4",
+  "text": "3-4 days in Rome",
+  "days": 4,
+  "expect": "itinerary"
+ },
+ {
+  "id": "explicit_rome",
+  "text": "10 days Rome Dec 22-31",
+  "days": 10,
+  "expect": "itinerary"
+ }
+]
