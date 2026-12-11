@@ -2618,6 +2618,22 @@ export default async function handler(req, res) {
       tripIntent
         ? resolvedDestination(askText, clarificationAnswers, tripContext?.destination)
         : null;
+    // The App Store client does not send requireItinerary and cannot decode
+    // {mode:'clarify', questions}. It already renders the origin-missing shape.
+    // A request that includes the field (true or false) keeps the questions shape.
+    const sendClarify = (questions, partialIntent) => {
+      if (body?.requireItinerary != null) {
+        return res.status(200).json({ mode: "clarify", questions, partialIntent });
+      }
+      return res.status(200).json({
+        intent: "clarification_needed",
+        clarificationNeeded: true,
+        clarificationPrompt: questions[0]?.prompt || "",
+        items: [],
+        ...(mode === "create_trip" ? { trip: null, alternatives: [] } : {}),
+        routing: describeRouting(askPlan, mode, resolvedMode),
+      });
+    };
     if (tripIntent) {
       const questions = buildClarification({ intent: tripIntent, destination, text: askText });
       if (questions.length) {
@@ -2628,11 +2644,7 @@ export default async function handler(req, res) {
             rawPreview: askText.slice(0, 180),
           })
         );
-        return res.status(200).json({
-          mode: "clarify",
-          questions,
-          partialIntent: partialIntentView(tripIntent, destination),
-        });
+        return sendClarify(questions, partialIntentView(tripIntent, destination));
       }
     }
     const extractedDates =
