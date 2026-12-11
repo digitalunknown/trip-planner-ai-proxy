@@ -20,6 +20,9 @@ import {
   clarificationPromptNote,
   isAmbiguousHoliday,
   openDestinationIdeas,
+  continentOnlyAsk,
+  modeFromAsk,
+  asksForRoadTrip,
 } from "../lib/tripIntent.js";
 import {
   CHUNK_MIN_DAYS,
@@ -33,6 +36,9 @@ import {
   shiftStopsAfterTravel,
   addDayTripTravel,
   dropExtraDinners,
+  dropExtraLunches,
+  dropStrayHotels,
+  applyScheduleConstraints,
 } from "../lib/createTripPipeline.js";
 /**
  * TripStacks AI backend — POST /api/ai
@@ -1340,6 +1346,17 @@ function resolveAskPlan({ mode, text, tripContext, origin, answers = null }) {
     deliverable = DELIVERABLES.DESTINATIONS;
   }
 
+  // A continent plus a duration is a set of places, not one city's itinerary.
+  // A named city inside that continent stays an itinerary. A refill that
+  // declares Intent=full_itinerary is never reclassified.
+  if (
+    deliverable === DELIVERABLES.FULL_ITINERARY &&
+    continentOnlyAsk(raw) &&
+    declaredIntent !== "full_itinerary"
+  ) {
+    deliverable = DELIVERABLES.DESTINATIONS;
+  }
+
   // "Somewhere warm" / "somewhere to ski" names a preference, not a city.
   // Asking "where?" drops the cue. Return destination ideas that honor it.
   // A refill that declares Intent=full_itinerary is never reclassified.
@@ -1619,6 +1636,19 @@ function stopsPerDayGuide(days, pace = "balanced") {
 }
 
 /** Append hard day-count + spread + item-count requirements for create_trip. */
+function scheduleAskLine(intent) {
+  const schedule = intent?.schedule;
+  if (!schedule) return "";
+  const bits = [];
+  if (schedule.window === "evenings") {
+    bits.push("HARD SCHEDULE: evenings only. Every activity starts at 17:00 or later. No morning or afternoon sights. No lunch.");
+  } else if (schedule.window === "daytime") {
+    bits.push("HARD SCHEDULE: business hours only. Every activity is between 09:00 and 17:00. No evening sights.");
+  }
+  if (schedule.nightlife) bits.push("Include a nightlife stop (category nightlife) on each full day.");
+  return bits.length ? `${bits.join(" ")} ` : "";
+}
+
 function enforceCreateTripDays(text, referenceDate = new Date(), extractedDates = null, intent = null) {
   const raw = safeString(text).trim();
   if (!raw) return raw;
@@ -1663,6 +1693,10 @@ function enforceCreateTripDays(text, referenceDate = new Date(), extractedDates 
       : "") +
     (intent?.travelers ? `Travelers: ${intent.travelers}. ` : "") +
     (intent?.pace && intent.pace !== "balanced" ? `Pace: ${intent.pace}. ` : "") +
+    scheduleAskLine(intent) +
+    (intent?.holidayPhrase
+      ? `The user named a holiday (${intent.holidayPhrase}) but not its dates. Set trip.isDatesSet=true and startDate/endDate to that holiday's next occurrence, spanning the requested length. If you cannot tell the dates, leave isDatesSet false. `
+      : "") +
     (extractedDates
       ? ""
       : `Set trip.isDatesSet=true with YYYY-MM-DD dates when the user gave calendar dates; otherwise unscheduledDaysCount=${days}. `) +
@@ -2978,10 +3012,19 @@ export default async function handler(req, res) {
           pace: tripIntent?.pace,
           travelers: tripIntent?.travelers,
           stopsGuide,
-          skeletonSystem: buildSkeletonSystemPrompt({ dayCount: chunkDayCount, pace: tripIntent?.pace }),
+          skeletonSystem: buildSkeletonSystemPrompt({
+            dayCount: chunkDayCount,
+            pace: tripIntent?.pace,
+            holidayPhrase: tripIntent?.holidayPhrase || "",
+            roadTrip: asksForRoadTrip(plannedAsk),
+          }),
           chunkSystem,
           ask: plannedAsk,
           namedStay,
+          modeHint: modeFromAsk(plannedAsk),
+          roadTrip: asksForRoadTrip(plannedAsk),
+          schedule: tripIntent?.schedule || null,
+          acceptHolidayDates: Boolean(tripIntent?.holidayPhrase),
           hasBudget: () => remainingMs() >= 12_000,
           log: (e) => console.log(JSON.stringify(e)),
         });
@@ -3380,8 +3423,12 @@ export default async function handler(req, res) {
       // Same venue written by two parallel chunks (or twice in one call) is dropped
       // here. The refill below replaces the stop the duplicate took with it.
       const deduped = dedupeStops(cleanedItems);
-      cleanedItems = dropExtraDinners(deduped.items);
-      cleanedItems = addDayTripTravel(cleanedItems, firstCall?.dayPlans || null);
+      cleanedItems = dropExtraLunches(dropExtraDinners(deduped.items));
+      cleanedItems = dropStrayHotels(cleanedItems, firstCall?.dayPlans || null, dayCount);
+      cleanedItems = addDayTripTravel(cleanedItems, firstCall?.dayPlans || null, {
+        modeHint: modeFromAsk(plannedAsk),
+      });
+      cleanedItems = applyScheduleConstraints(cleanedItems, tripIntent?.schedule);
       let validation = tripIntent
         ? validateAgainstIntent(cleanedItems, tripIntent, dayCount)
         : null;
@@ -3389,8 +3436,8 @@ export default async function handler(req, res) {
         ? [...new Set([...validation.emptyDays, ...validation.thinDays, ...(validation.mealDays || [])])].sort((a, b) => a - b)
         : [];
       // One parallel batch for days that are empty, under the stop minimum, or
-      // missing a meal on a full stationary day. A missing lunch on an arrival
-      // or departure day is not sent back to the model.
+      // missing a meal on a full day. A missing lunch on the first or last day
+      // is not sent back to the model. A middle day that changes city is a full day.
       if (shortDays.length > 0 && remainingMs() >= 12_000) {
         try {
           const hotelTitle = cleanedItems.find(
@@ -3410,13 +3457,16 @@ export default async function handler(req, res) {
             ask: plannedAsk,
             avoidTitles: cleanedItems.map((i) => i.title),
             dayPlans: firstCall?.dayPlans || null,
+            schedule: tripIntent?.schedule || null,
           });
           const extra = filled.map((item) => sanitizeItem(item, "create_trip")).filter(Boolean);
           console.log(
             JSON.stringify({ event: "short_days_filled", shortDays, added: extra.length })
           );
           if (extra.length) {
-            cleanedItems = dedupeStops([...cleanedItems, ...extra]).items;
+            cleanedItems = dropExtraLunches(dropExtraDinners(dedupeStops([...cleanedItems, ...extra]).items));
+            cleanedItems = dropStrayHotels(cleanedItems, firstCall?.dayPlans || null, dayCount);
+            cleanedItems = applyScheduleConstraints(cleanedItems, tripIntent?.schedule);
             validation = validateAgainstIntent(cleanedItems, tripIntent, dayCount);
           }
         } catch (err) {
