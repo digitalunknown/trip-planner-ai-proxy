@@ -22,6 +22,12 @@ import {
   needsHolidayDates,
   modeFromAsk,
   extractNumericDateRange,
+  isPlaceDiscoveryAsk,
+  isUnparseableAsk,
+  isGibberishToken,
+  inferScheduleConstraints,
+  easterSundayMs,
+  resolveComputableHoliday,
 } from "../lib/tripIntent.js";
 import {
   dedupeStops,
@@ -37,6 +43,10 @@ import {
   dropStrayHotels,
   applyArrivalModes,
   applyScheduleConstraints,
+  repairMealCategories,
+  dropOneNightHotels,
+  trustHolidayGuess,
+  isPlaceholderDestination,
   buildSkeletonSystemPrompt,
   buildSkeletonSchema,
   minNightsPerBase,
@@ -370,9 +380,14 @@ test("travel duration follows distance, and the leg pushes that day's stops", ()
     { latitude: 35.05, longitude: 135.0 },
     { purpose: "dayTrip" }
   );
-  assert.equal(hop.mode, "travel");
-  assert.equal(hop.title, "Travel to Nara");
-  assert.ok(hop.minutes >= 30 && hop.minutes < 120);
+  assert.equal(hop.mode, "transit");
+  assert.equal(hop.title, "Transit to Nara");
+  assert.ok(hop.minutes >= 15 && hop.minutes < 120);
+  assert.equal(
+    planTravelLeg("Kyoto", "Nara", { latitude: 35.0, longitude: 135.0 }, { latitude: 35.004, longitude: 135.0 }, { purpose: "dayTrip" }),
+    null
+  );
+  assert.equal(planTravelLeg("Kyoto", "Nara", null, null, { purpose: "dayTrip" }), null);
   const far = planTravelLeg(
     "Madrid",
     "New York",
@@ -516,8 +531,8 @@ test("skeleton requires a travel mode and does not name places", () => {
   assert.doesNotMatch(prompt, /\b(?:naxos|santorini|crete|vail|breckenridge|aspen|kyoto|hakone|bratislava|vienna|melk)\b/i);
   const schema = buildSkeletonSchema();
   assert.deepEqual(schema.properties.days.items.required.sort(), ["arriveBy", "city", "dayTripBy"]);
-  assert.deepEqual(schema.properties.days.items.properties.arriveBy.enum, ["ferry", "flight", "train", "drive", "bus"]);
-  assert.deepEqual(schema.properties.days.items.properties.dayTripBy.enum, ["ferry", "flight", "train", "drive", "bus"]);
+  assert.deepEqual(schema.properties.days.items.properties.arriveBy.enum, ["ferry", "flight", "train", "drive", "bus", "walk", "transit"]);
+  assert.deepEqual(schema.properties.days.items.properties.dayTripBy.enum, ["ferry", "flight", "train", "drive", "bus", "walk", "transit"]);
   assert.equal(schema.properties.days.minItems, undefined);
 });
 
@@ -679,7 +694,7 @@ test("handler: explicit 10 days Rome Dec 22-31 is one itinerary of exactly 10 da
   assert.equal(calls[0].body.generationConfig.thinkingConfig.thinkingLevel, "minimal");
   assert.equal(calls[0].body.generationConfig.maxOutputTokens, 1024);
   const skProps = Object.keys(calls[0].body.generationConfig.responseSchema.properties);
-  assert.deepEqual(skProps.sort(), ["days", "destination", "holidayEnd", "holidayStart", "tripName"]);
+  assert.deepEqual(skProps.sort(), ["days", "destination", "holidayConfidence", "holidayEnd", "holidayStart", "tripName"]);
   for (const c of calls.slice(1)) assert.equal(c.body.generationConfig.thinkingConfig.thinkingLevel, "low");
   const { trip, tripIntent, items } = res.payload;
   assert.match(trip.startDate, /-12-22$/);
@@ -893,11 +908,9 @@ test("handler: multi-city skeleton assigns a stay per city, a travel leg, and pe
   const seville = res.payload.items.find((i) => i.title === "Hotel Seville");
   assert.match(madrid.notes, /^Base for days 1-3\.$/);
   assert.match(seville.notes, /^Base for days 4-6\.$/);
-  const travel = res.payload.items.filter((i) => /^(?:Train|Bus|Drive|Flight|Ferry|Travel) to /.test(i.title) || i.kind === "flight");
-  assert.deepEqual(travel.map((t) => t.title), ["Travel to Seville", "Travel to Barcelona", "Travel to Seville"]);
+  const travel = res.payload.items.filter((i) => /^(?:Train|Bus|Drive|Flight|Ferry|Travel|Walk|Transit) to /.test(i.title) || i.kind === "flight");
+  assert.deepEqual(travel.map((t) => t.title), ["Travel to Seville"]);
   assert.equal(travel[0].dayIndex, 3);
-  assert.equal(travel[1].dayIndex, 5);
-  assert.equal(travel[2].dayIndex, 5);
   assert.ok(travel.every((t) => t.kind === "activity" && t.category === "other"));
   assert.equal(travel[0].startTime, "08:00");
   assert.equal(travel[0].endTime, "10:00");
@@ -923,11 +936,11 @@ test("handler: multi-city skeleton assigns a stay per city, a travel leg, and pe
   assert.ok(daySchema.properties.dayTrip);
   assert.equal(daySchema.required.includes("arriveBy"), true);
   assert.equal(daySchema.required.includes("dayTripBy"), true);
-  assert.deepEqual(daySchema.properties.arriveBy.enum, ["ferry", "flight", "train", "drive", "bus"]);
+  assert.deepEqual(daySchema.properties.arriveBy.enum, ["ferry", "flight", "train", "drive", "bus", "walk", "transit"]);
   assert.equal(daySchema.properties.arriveBy.nullable, true);
 });
 
-test("handler: too many bases re-prompts the skeleton once", async () => {
+test("handler: too many bases are folded locally, without a second skeleton call", async () => {
   const days = [];
   for (const city of ["Lima", "Cusco", "Arequipa", "Puno", "Nazca", "Iquitos"]) {
     days.push({ city, anchors: [`${city} museum`] }, { city, anchors: [`${city} market`] });
@@ -939,8 +952,10 @@ test("handler: too many bases re-prompts the skeleton once", async () => {
     res
   );
   assert.equal(res.statusCode, 200);
-  assert.equal(calls.filter((c) => c.kind === "skeleton").length, 2);
+  assert.equal(calls.filter((c) => c.kind === "skeleton").length, 1);
   assert.equal(res.payload.tripIntent.satisfied, true);
+  const hotels = res.payload.items.filter((item) => item.category === "hotel");
+  assert.ok(hotels.length <= 4);
   assert.equal(res.payload.items.some((i) => /^Stay in\b/.test(i.title)), false);
 });
 
@@ -1062,20 +1077,30 @@ test("a full middle day needs one lunch even on a city change; extras are droppe
 test("evenings, business hours, and nightlife are enforced without a new venue", () => {
   const items = [
     { kind: "activity", category: "museum", dayIndex: 1, title: "Morning gallery", startTime: "09:00", endTime: "11:00" },
+    { kind: "activity", category: "cafe", dayIndex: 1, title: "Morning coffee", startTime: "08:30", endTime: "09:00" },
+    { kind: "activity", category: "restaurant", dayIndex: 1, title: "Lunch", startTime: "12:30", endTime: "13:30" },
     { kind: "activity", category: "restaurant", dayIndex: 1, title: "Dinner", startTime: "19:30", endTime: "21:00" },
+    { kind: "activity", category: "bar", dayIndex: 1, title: "Night bar", startTime: "21:30", endTime: "23:00" },
     { kind: "activity", category: "museum", dayIndex: 2, title: "Late museum", startTime: "20:00", endTime: "21:30" },
     { kind: "activity", category: "other", dayIndex: 1, title: "Train to Calder", startTime: "08:00", endTime: "09:30" },
   ];
-  const evenings = applyScheduleConstraints(items, { window: "evenings", nightlife: true });
-  const gallery = evenings.find((i) => i.title === "Morning gallery");
-  assert.ok(gallery.startTime >= "17:00");
+  const evenings = applyScheduleConstraints(items, { window: "evenings", nightlife: true, noNightlife: false });
+  assert.equal(evenings.find((i) => i.title === "Morning gallery"), undefined);
+  assert.equal(evenings.find((i) => i.title === "Morning coffee"), undefined);
+  assert.equal(evenings.find((i) => i.title === "Lunch"), undefined);
   const dinner = evenings.find((i) => i.title === "Dinner");
-  assert.equal(dinner.category, "nightlife");
-  assert.ok(dinner.startTime >= "20:00");
+  assert.equal(dinner.category, "restaurant");
+  assert.equal(dinner.startTime, "19:30");
+  const bar = evenings.find((i) => i.title === "Night bar");
+  assert.equal(bar.category, "nightlife");
+  assert.ok(bar.startTime >= "21:00");
   assert.equal(evenings.find((i) => i.title === "Train to Calder").startTime, "08:00");
   const daytime = applyScheduleConstraints(items, { window: "daytime", nightlife: false });
   assert.equal(daytime.find((i) => i.title === "Late museum").startTime, "16:00");
   assert.equal(daytime.find((i) => i.title === "Morning gallery").startTime, "09:00");
+  const quiet = applyScheduleConstraints(items, { window: "any", noNightlife: true, nightlife: false });
+  assert.equal(quiet.find((i) => i.title === "Night bar"), undefined);
+  assert.ok(quiet.find((i) => i.title === "Dinner"));
 });
 
 test("grounds and a second activity at the same place collapse; a sibling venue does not", () => {
@@ -1235,4 +1260,164 @@ test("handler: a continent duration is ideas, a named route is an itinerary, a r
   assert.notEqual(nonLatin.payload.mode, "clarify");
   assert.equal(nonLatin.payload.routing.deliverable, "full_itinerary");
   assert.equal(letters[0].kind, "single");
+});
+
+test("day-trip legs get a mode, and hops under 1km or without pins are dropped", () => {
+  const walk = planTravelLeg(
+    "Inn",
+    "Gate",
+    { latitude: 41.0, longitude: 12.0 },
+    { latitude: 41.012, longitude: 12.0 },
+    { purpose: "dayTrip" }
+  );
+  assert.equal(walk.mode, "walk");
+  assert.match(walk.title, /^Walk to /);
+  const drive = planTravelLeg(
+    "Inn",
+    "Ridge",
+    { latitude: 41.0, longitude: 12.0 },
+    { latitude: 41.4, longitude: 12.0 },
+    { purpose: "dayTrip" }
+  );
+  assert.equal(drive.mode, "drive");
+  const hinted = planTravelLeg(
+    "Inn",
+    "Ridge",
+    { latitude: 41.0, longitude: 12.0 },
+    { latitude: 41.05, longitude: 12.0 },
+    { purpose: "dayTrip", mode: "drive" }
+  );
+  assert.equal(hinted.mode, "drive");
+  const near = addDayTripTravel(
+    [
+      { kind: "activity", category: "hotel", dayIndex: 1, title: "Inn", latitude: 41.0, longitude: 12.0 },
+      { kind: "activity", category: "attraction", dayIndex: 1, title: "Gate", latitude: 41.001, longitude: 12.0 },
+    ],
+    [{ city: "Alden", dayTrip: "Gate", dayTripBy: "" }]
+  );
+  assert.equal(near.some((item) => / to /.test(item.title)), false);
+});
+
+test("a sit-down meal is a restaurant, and nightlife is only a bar or club", () => {
+  const fixed = repairMealCategories([
+    { kind: "activity", category: "nightlife", dayIndex: 1, title: "Dinner at the harbor", startTime: "19:30", endTime: "21:00" },
+    { kind: "activity", category: "bar", dayIndex: 1, title: "Cellar club", startTime: "22:00", endTime: "23:30" },
+    { kind: "activity", category: "nightlife", dayIndex: 2, title: "Osteria", notes: "grilled fish", startTime: "20:00", endTime: "21:30" },
+  ]);
+  assert.equal(fixed.find((item) => item.title.startsWith("Dinner")).category, "restaurant");
+  assert.equal(fixed.find((item) => item.title === "Cellar club").category, "bar");
+  assert.equal(fixed.find((item) => item.title === "Osteria").category, "restaurant");
+});
+
+test("busy days, quiet trips, and a nightlife ask are read from the wording", () => {
+  const busy = inferScheduleConstraints("conference all day, only free in the evenings, 4 days in bram");
+  assert.equal(busy.window, "evenings");
+  assert.equal(busy.allowLunch, false);
+  const quiet = inferScheduleConstraints("a quiet week in bram, no nightlife");
+  assert.equal(quiet.noNightlife, true);
+  assert.equal(quiet.nightlife, false);
+  const night = inferScheduleConstraints("a long weekend in bram for nightlife");
+  assert.equal(night.nightlife, true);
+  assert.equal(night.noNightlife, false);
+  const hours = inferScheduleConstraints("keep it to business hours in bram");
+  assert.equal(hours.window, "daytime");
+});
+
+test("moveable feasts use a formula, and an unsure guess is not trusted", () => {
+  const easter2026 = new Date(easterSundayMs(2026));
+  assert.equal(easter2026.getUTCDay(), 0);
+  assert.equal(easter2026.toISOString().slice(0, 10), "2026-04-05");
+  const next = resolveComputableHoliday("easter week in bram", 7, TODAY);
+  assert.equal(next.holiday, "Easter");
+  assert.equal(next.startDate > "2026-12-10", true);
+  const intent = extractTripIntent("easter week in bram", TODAY);
+  assert.equal(intent.holiday, "Easter");
+  assert.equal(intent.holidayPhrase, null);
+  assert.ok(intent.startDate);
+  const july = extractTripIntent("a week in bram around July 4th", TODAY);
+  assert.equal(july.holiday, "July 4");
+  assert.match(july.startDate, /^2027-07-/);
+  assert.equal(july.holidayPhrase, null);
+  const diwali = extractTripIntent("10 days in bram during diwali", TODAY);
+  assert.equal(diwali.holiday, "diwali");
+  assert.equal(diwali.holidayPhrase, "diwali");
+  assert.equal(diwali.startDate, null);
+  assert.equal(trustHolidayGuess({ confidence: "low", start: "2027-10-20", end: "2027-10-29" }), false);
+  assert.equal(trustHolidayGuess({ confidence: "high", start: "2027-10-20", end: "2027-10-29" }), true);
+  assert.equal(trustHolidayGuess({ confidence: "high", start: null, end: null }), false);
+  const spring = extractTripIntent("a week in bram over spring break", TODAY);
+  const questions = buildClarification({ intent: { ...spring, holidayUnsure: true }, destination: "bram", text: "a week in bram over spring break" });
+  assert.equal(questions.some((q) => q.id === "holiday"), true);
+});
+
+test("discovery wording stays ideas, and gibberish or a placeholder destination clarifies", async () => {
+  assert.equal(isPlaceDiscoveryAsk("best places for a beach week in June"), true);
+  assert.equal(isPlaceDiscoveryAsk("plan a 5 day trip to Lisbon, best food"), false);
+  assert.equal(isGibberishToken("asdf"), true);
+  assert.equal(isGibberishToken("bram"), false);
+  assert.equal(textNamesAPlace("5 days asdf qwerty"), false);
+  assert.equal(isUnparseableAsk("asdf qwerty zxcv"), true);
+  assert.equal(isUnparseableAsk("???"), true);
+  assert.equal(isUnparseableAsk("plan a week in bram"), false);
+  assert.equal(isPlaceholderDestination("Undetermined"), true);
+  assert.equal(isPlaceholderDestination("Bram"), false);
+
+  const ideas = {
+    intent: "destination_discovery",
+    clarificationNeeded: false,
+    clarificationPrompt: "",
+    trip: { name: "", destination: "", isDatesSet: false, startDate: null, endDate: null, unscheduledDaysCount: 1, summary: "" },
+    items: [stop(0, "other", "North shore", null, null), stop(0, "other", "South shore", null, null)],
+  };
+  stubPipeline({ single: ideas });
+  const discovered = makeRes();
+  await handler(
+    { method: "POST", headers: {}, body: { mode: "create_trip", text: "best places for a food tour in October" } },
+    discovered
+  );
+  assert.equal(discovered.payload.routing.deliverable, "destinations");
+  assert.equal(discovered.payload.routing.isRecommendation, true);
+  assert.notEqual(discovered.payload.mode, "clarify");
+
+  const junk = makeRes();
+  await handler(
+    { method: "POST", headers: {}, body: { mode: "create_trip", text: "asdf qwerty zxcv" } },
+    junk
+  );
+  assert.equal(junk.payload.mode, "clarify");
+  assert.ok(junk.payload.questions.some((q) => q.id === "destination"));
+
+  stubPipeline({
+    single: {
+      intent: "full_itinerary",
+      clarificationNeeded: false,
+      clarificationPrompt: "",
+      trip: { name: "Undetermined", destination: "Undetermined", isDatesSet: false, startDate: null, endDate: null, unscheduledDaysCount: 3, summary: "x" },
+      items: [stop(0, "hotel", "Stay in Undetermined", null, null), stop(0, "cafe", "Cafe", "09:00", "10:00")],
+    },
+  });
+  const placeholder = makeRes();
+  await handler(
+    { method: "POST", headers: {}, body: { mode: "create_trip", text: "plan a long weekend in bram" } },
+    placeholder
+  );
+  assert.equal(placeholder.payload.mode, "clarify");
+  assert.equal(placeholder.payload.items, undefined);
+});
+
+test("mid-trip one-night hotels fold unless the ask is a road trip", () => {
+  const hotels = [
+    { kind: "activity", category: "hotel", dayIndex: 0, title: "Inn Alder", location: "Alder" },
+    { kind: "activity", category: "hotel", dayIndex: 3, title: "Inn Bram", location: "Bram" },
+    { kind: "activity", category: "hotel", dayIndex: 4, title: "Inn Calder", location: "Calder" },
+    { kind: "activity", category: "hotel", dayIndex: 6, title: "Inn Denn", location: "Denn" },
+  ];
+  const folded = dropOneNightHotels(hotels, 8, { keepOneNights: false });
+  assert.deepEqual(folded.map((item) => item.title), ["Inn Alder", "Inn Calder", "Inn Denn"]);
+  const road = dropOneNightHotels(hotels, 8, { keepOneNights: true });
+  assert.equal(road.length, 4);
+  const cities = ["Alder", "Alder", "Bram", "Calder", "Denn", "Denn", "Denn"];
+  const merged = mergeShortBases(cities.map((city) => ({ city, anchors: [] })));
+  assert.equal(merged.filter((day) => day.city === "Bram").length, 0);
+  assert.equal(merged.filter((day) => day.city === "Calder").length, 0);
 });

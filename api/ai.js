@@ -23,6 +23,8 @@ import {
   continentOnlyAsk,
   modeFromAsk,
   asksForRoadTrip,
+  isPlaceDiscoveryAsk,
+  isUnparseableAsk,
 } from "../lib/tripIntent.js";
 import {
   CHUNK_MIN_DAYS,
@@ -38,7 +40,12 @@ import {
   dropExtraDinners,
   dropExtraLunches,
   dropStrayHotels,
+  dropOneNightHotels,
   applyScheduleConstraints,
+  repairMealCategories,
+  isPlaceholderStay,
+  isPlaceholderDestination,
+  trustHolidayGuess,
 } from "../lib/createTripPipeline.js";
 /**
  * TripStacks AI backend — POST /api/ai
@@ -1357,6 +1364,16 @@ function resolveAskPlan({ mode, text, tripContext, origin, answers = null }) {
     deliverable = DELIVERABLES.DESTINATIONS;
   }
 
+  // "Best places for a kind of trip in June" is discovery even with a month
+  // or a duration. An explicit "plan my trip" still wins.
+  if (
+    isPlaceDiscoveryAsk(raw) &&
+    declaredIntent !== "full_itinerary" &&
+    !explicitItinerary
+  ) {
+    deliverable = DELIVERABLES.DESTINATIONS;
+  }
+
   // "Somewhere warm" / "somewhere to ski" names a preference, not a city.
   // Asking "where?" drops the cue. Return destination ideas that honor it.
   // A refill that declares Intent=full_itinerary is never reclassified.
@@ -1641,11 +1658,12 @@ function scheduleAskLine(intent) {
   if (!schedule) return "";
   const bits = [];
   if (schedule.window === "evenings") {
-    bits.push("HARD SCHEDULE: evenings only. Every activity starts at 17:00 or later. No morning or afternoon sights. No lunch.");
+    bits.push("HARD SCHEDULE: the traveler is busy during the day. Nothing before 17:00 except a meal they explicitly asked for. No daytime coffee, lunch, or sights.");
   } else if (schedule.window === "daytime") {
     bits.push("HARD SCHEDULE: business hours only. Every activity is between 09:00 and 17:00. No evening sights.");
   }
-  if (schedule.nightlife) bits.push("Include a nightlife stop (category nightlife) on each full day.");
+  if (schedule.noNightlife) bits.push("Do not schedule nightlife, bars, or clubs.");
+  else if (schedule.nightlife) bits.push("After each dinner, include one bar or club (category nightlife, 21:00 or later). The dinner itself is category restaurant, not nightlife.");
   return bits.length ? `${bits.join(" ")} ` : "";
 }
 
@@ -1695,7 +1713,7 @@ function enforceCreateTripDays(text, referenceDate = new Date(), extractedDates 
     (intent?.pace && intent.pace !== "balanced" ? `Pace: ${intent.pace}. ` : "") +
     scheduleAskLine(intent) +
     (intent?.holidayPhrase
-      ? `The user named a holiday (${intent.holidayPhrase}) but not its dates. Set trip.isDatesSet=true and startDate/endDate to that holiday's next occurrence, spanning the requested length. If you cannot tell the dates, leave isDatesSet false. `
+      ? `The user named a holiday (${intent.holidayPhrase}) but not its dates. If you know the exact civil dates for that year, set trip.holidayConfidence to "high" and trip.isDatesSet=true with those YYYY-MM-DD dates. If you are not certain, set holidayConfidence to "low" and leave the dates unset. Do not guess. `
       : "") +
     (extractedDates
       ? ""
@@ -2985,7 +3003,8 @@ export default async function handler(req, res) {
     // trips and any chunked failure use the single compact call below.
     const stopsGuide = stopsPerDayGuide(tripIntent?.days ?? 0, tripIntent?.pace);
     const chunkSystem = buildDayChunkSystemPrompt({
-      humanDayRules: HUMAN_DAY_RULES,
+      humanDayRules:
+        "Local HH:mm. One neighborhood per day. Coordinates on every stop. Notes under 12 words. A meal is category restaurant. A bar or club after dinner is category nightlife and is not a meal.",
       categories: PLACE_FINDER_CATEGORIES,
     });
     let firstCall = null;
@@ -3398,6 +3417,41 @@ export default async function handler(req, res) {
       // The requested length is exact. The model sometimes returns dates that span
       // N+1 days (or N-1) for "N days"; trim/extend them to the asked length. Dates
       // the user typed are never touched.
+      if (tripIntent?.holidayPhrase && !tripIntent.startDate) {
+        const guess = firstCall.holidayGuess || {
+          start: result.trip?.startDate,
+          end: result.trip?.endDate,
+          confidence: result.trip?.holidayConfidence,
+        };
+        if (firstCall.holidayUnsure || !trustHolidayGuess(guess)) {
+          const unsure = { ...tripIntent, holidayUnsure: true };
+          const questions = buildClarification({ intent: unsure, destination, text: askText });
+          return res.status(200).json({
+            mode: "clarify",
+            questions,
+            partialIntent: partialIntentView(unsure, destination),
+          });
+        }
+        trip.isDatesSet = true;
+        trip.startDate = guess.start;
+        trip.endDate = guess.end;
+        trip.unscheduledDaysCount = 0;
+        tripIntent.holiday = tripIntent.holiday || tripIntent.holidayPhrase;
+        tripIntent.datesAssumed = true;
+        tripIntent.datesSource = tripIntent.datesSource || "holiday";
+      }
+      if (isPlaceholderDestination(trip.destination) || isUnparseableAsk(askText)) {
+        const questions = buildClarification({
+          intent: { ...tripIntent, holidayAmbiguous: false, holidayUnsure: false },
+          destination: null,
+          text: "",
+        });
+        return res.status(200).json({
+          mode: "clarify",
+          questions,
+          partialIntent: partialIntentView(tripIntent, null),
+        });
+      }
       if (tripIntent?.days && tripIntent.days >= 2) {
         if (trip.isDatesSet) {
           repairTripDates(trip, tripIntent);
@@ -3423,8 +3477,11 @@ export default async function handler(req, res) {
       // Same venue written by two parallel chunks (or twice in one call) is dropped
       // here. The refill below replaces the stop the duplicate took with it.
       const deduped = dedupeStops(cleanedItems);
-      cleanedItems = dropExtraLunches(dropExtraDinners(deduped.items));
+      const roadTrip = asksForRoadTrip(plannedAsk);
+      cleanedItems = repairMealCategories(deduped.items);
+      cleanedItems = dropExtraLunches(dropExtraDinners(cleanedItems));
       cleanedItems = dropStrayHotels(cleanedItems, firstCall?.dayPlans || null, dayCount);
+      cleanedItems = dropOneNightHotels(cleanedItems, dayCount, { keepOneNights: roadTrip });
       cleanedItems = addDayTripTravel(cleanedItems, firstCall?.dayPlans || null, {
         modeHint: modeFromAsk(plannedAsk),
       });
@@ -3464,8 +3521,10 @@ export default async function handler(req, res) {
             JSON.stringify({ event: "short_days_filled", shortDays, added: extra.length })
           );
           if (extra.length) {
-            cleanedItems = dropExtraLunches(dropExtraDinners(dedupeStops([...cleanedItems, ...extra]).items));
+            cleanedItems = repairMealCategories(dedupeStops([...cleanedItems, ...extra]).items);
+            cleanedItems = dropExtraLunches(dropExtraDinners(cleanedItems));
             cleanedItems = dropStrayHotels(cleanedItems, firstCall?.dayPlans || null, dayCount);
+            cleanedItems = dropOneNightHotels(cleanedItems, dayCount, { keepOneNights: roadTrip });
             cleanedItems = applyScheduleConstraints(cleanedItems, tripIntent?.schedule);
             validation = validateAgainstIntent(cleanedItems, tripIntent, dayCount);
           }
@@ -3484,8 +3543,17 @@ export default async function handler(req, res) {
       // overlaps, but the same shift keeps both kinds consistent.
       cleanedItems = shiftStopsAfterTravel(cleanedItems);
       // Deterministic pass: each day morning → night, no overlaps, no
-      // "start your day" stop at 8:45 PM.
+      // "start your day" stop at 8:45 PM. The schedule pass runs after layout
+      // so a morning cue cannot pull an evenings-only stop back to 09:00.
       cleanedItems = layoutItinerary(cleanedItems);
+      cleanedItems = repairMealCategories(cleanedItems);
+      cleanedItems = applyScheduleConstraints(cleanedItems, tripIntent?.schedule);
+      cleanedItems = cleanedItems.filter((item) => {
+        if (isPlaceholderDestination(item?.title)) return false;
+        const cat = safeString(item?.category).toLowerCase();
+        if ((cat === "hotel" || cat === "lodging" || cat === "stay") && isPlaceholderStay(item?.title)) return false;
+        return true;
+      });
       for (const item of cleanedItems) delete item.parentSite;
       console.log(
         JSON.stringify({
