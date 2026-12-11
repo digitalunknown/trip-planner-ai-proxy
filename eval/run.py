@@ -31,6 +31,7 @@ def outcome(d):
                 and q.get("id")
                 and q.get("prompt")
                 and isinstance(q.get("options"), list)
+                and len(q.get("options")) >= 1
                 and isinstance(q.get("allowsCustom"), bool)
                 for q in qs
             )
@@ -65,7 +66,10 @@ def go(p):
     kind = outcome(d)
     it = d.get("items") or []
     tr = d.get("trip") or {}
-    stops = [i for i in it if isinstance(i, dict) and i.get("kind") == "activity" and i.get("category") != "hotel"]
+    stops = [
+        i for i in it
+        if isinstance(i, dict) and i.get("kind") == "activity" and i.get("category") not in ("hotel", "transport")
+    ]
     per = {}
     for i in stops:
         per[i.get("dayIndex")] = per.get(i.get("dayIndex"), 0) + 1

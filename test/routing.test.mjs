@@ -297,6 +297,24 @@ test("no schema requires coordinates", () => {
   }
 });
 
+test("ideas schema has no item enum and no minItems", () => {
+  // Gemini 400: "constraint that has too many states" when an array item's
+  // enum is combined with minItems. The ideas path must not send either.
+  const { buildRecommendationSchema } = __testables;
+  const schema = buildRecommendationSchema(
+    { deliverable: DELIVERABLES.DESTINATIONS },
+    10,
+    { includeTripShell: true }
+  );
+  const item = schema.properties.items.items;
+  assert.equal(schema.properties.items.minItems, undefined);
+  assert.equal(item.properties.category.enum, undefined);
+  assert.equal(item.properties.kind, undefined);
+  assert.equal(JSON.stringify(item).includes('"enum"'), false);
+  assert.ok(item.properties.latitude);
+  assert.ok(!item.required.includes("latitude"));
+});
+
 test("haversine sanity check", () => {
   const miles = haversineMiles(CHICAGO, { latitude: 39.0968, longitude: -120.0324 });
   assert.ok(miles > 1600 && miles < 1800, `got ${miles}`);

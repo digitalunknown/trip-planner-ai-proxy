@@ -14,7 +14,16 @@ import {
   buildClarification,
   readClarificationAnswers,
   resolvedDestination,
+  minStopsForDay,
+  openDestinationIdeas,
+  inferPreferenceCues,
 } from "../lib/tripIntent.js";
+import {
+  dedupeStops,
+  buildCityPlanItems,
+  cleanMixedScriptTitle,
+  normalizeVenueName,
+} from "../lib/createTripPipeline.js";
 
 const handler = (await import("../api/ai.js")).default;
 const TODAY = new Date("2026-12-10T18:00:00Z");
@@ -50,6 +59,7 @@ test("generic holidays are a question, not a guessed window", () => {
   for (const q of questions) {
     assert.ok(q.prompt);
     assert.ok(Array.isArray(q.options));
+    assert.ok(q.options.length >= 2, `${q.id} must offer choices`);
     assert.equal(typeof q.allowsCustom, "boolean");
   }
   const holiday = questions.find((q) => q.id === "holiday");
@@ -103,22 +113,111 @@ test("stated days that disagree with a date range ask which to use", () => {
   assert.equal(useLength.endDate, "2026-12-27");
 });
 
-test("eval prompts: Italy over the holidays asks which holiday; somewhere warm has no destination", () => {
+test("eval prompts: Italy over the holidays asks which holiday; somewhere warm is ideas", () => {
   const italy = "10 days in Italy over the holidays, we love food";
   const italyIntent = extractTripIntent(italy, TODAY);
   assert.equal(inferDestination(italy), "Italy");
   assert.equal(italyIntent.holidayAmbiguous, true);
   assert.deepEqual(
-    buildClarification({ intent: italyIntent, destination: "Italy" }).map((q) => q.id),
+    buildClarification({ intent: italyIntent, destination: "Italy", text: italy }).map((q) => q.id),
     ["holiday"]
   );
   const warm = "I want a 10 day trip for the holidays, somewhere warm";
-  const warmIntent = extractTripIntent(warm, TODAY);
   assert.equal(inferDestination(warm), null);
-  assert.deepEqual(
-    buildClarification({ intent: warmIntent, destination: null }).map((q) => q.id),
-    ["destination", "holiday"]
-  );
+  assert.deepEqual(inferPreferenceCues(warm), ["warm"]);
+  const ideas = openDestinationIdeas({ text: warm });
+  assert.equal(ideas.open, true);
+  assert.deepEqual(ideas.cues, ["warm"]);
+  // The cue is the answer. Don't ask "where?" and drop "warm".
+  assert.equal(buildClarification({ intent: extractTripIntent(warm, TODAY), destination: null, text: warm }).some((q) => q.id === "destination"), false);
+});
+
+test("arrival and departure days use a lighter minimum and still count", () => {
+  assert.equal(minStopsForDay({ pace: "balanced" }, 0, 14), 2);
+  assert.equal(minStopsForDay({ pace: "balanced" }, 13, 14), 2);
+  assert.equal(minStopsForDay({ pace: "balanced" }, 6, 14), 3);
+  assert.equal(minStopsForDay({ pace: "relaxed" }, 0, 10), 2);
+  assert.equal(minStopsForDay({ pace: "packed" }, 3, 8), 4);
+  const stop = (d) => ({ kind: "activity", category: "bar", dayIndex: d, title: `Stop ${d}` });
+  const items = [
+    { kind: "activity", category: "hotel", dayIndex: 0, title: "Stay" },
+    stop(0),
+  ];
+  for (let d = 1; d < 13; d++) items.push(stop(d), stop(d), stop(d));
+  items.push(stop(13));
+  const v = validateAgainstIntent(items, { days: 14, pace: "balanced" }, 14);
+  assert.deepEqual(v.thinDays, [0, 13]);
+  assert.deepEqual(v.emptyDays, []);
+  assert.equal(v.ok, false);
+  const travel = { kind: "activity", category: "transport", dayIndex: 13, title: "Travel to Athens" };
+  const withTravel = validateAgainstIntent([...items, travel], { days: 14, pace: "balanced" }, 14);
+  assert.deepEqual(withTravel.thinDays, [0, 13]);
+});
+
+test("duplicate venues collapse by name and by pin, and the day is left short", () => {
+  const stop = (day, title, lat) => ({
+    kind: "activity", category: "attraction", dayIndex: day, title, latitude: lat, longitude: 16.37,
+  });
+  const items = [
+    stop(2, "St. Stephen's Cathedral", 48.208),
+    stop(4, "St. Stephen's", 48.208),
+    stop(5, "Spanish Steps", 41.906),
+    stop(9, "The Spanish Steps", 41.906),
+    stop(1, "Place des Vosges", 48.856),
+    stop(7, "place des vosges", 48.855),
+    stop(0, "Cafe A", 48.2),
+    stop(0, "Lunch A", 48.21),
+    { kind: "activity", category: "hotel", dayIndex: 0, title: "Stay in Vienna" },
+    { kind: "activity", category: "transport", dayIndex: 4, title: "Travel to Salzburg" },
+  ];
+  const { items: kept, droppedDays } = dedupeStops(items);
+  const titles = kept.filter((i) => i.category === "attraction").map((i) => normalizeVenueName(i.title));
+  assert.equal(titles.filter((t) => t.includes("spanish")).length, 1);
+  assert.equal(titles.filter((t) => t.includes("vosges")).length, 1);
+  assert.equal(titles.filter((t) => t.includes("stephen") || t.includes("stephans")).length, 1);
+  assert.ok(kept.some((i) => i.category === "hotel"));
+  assert.ok(kept.some((i) => i.category === "transport"));
+  assert.ok(droppedDays.includes(4) || droppedDays.includes(9));
+  const unlocated = dedupeStops([
+    { kind: "activity", category: "cafe", dayIndex: 0, title: "Cafe A", latitude: null, longitude: null },
+    { kind: "activity", category: "restaurant", dayIndex: 1, title: "Lunch B", latitude: null, longitude: null },
+  ]);
+  assert.equal(unlocated.items.length, 2);
+});
+
+test("mixed-script garbage in a name is dropped, a real side is kept", () => {
+  assert.equal(cleanMixedScriptTitle("Gargiレー / Garfinkel's"), "Garfinkel's");
+  assert.equal(cleanMixedScriptTitle("Gargiレー"), "");
+  assert.equal(cleanMixedScriptTitle("Café de la Paix"), "Café de la Paix");
+  assert.equal(cleanMixedScriptTitle("浅草寺"), "浅草寺");
+});
+
+test("multi-city spans get a stay per city and a travel leg on the change", () => {
+  const dayPlans = [
+    ...Array.from({ length: 4 }, () => ({ city: "Madrid" })),
+    ...Array.from({ length: 3 }, () => ({ city: "Seville" })),
+    ...Array.from({ length: 3 }, () => ({ city: "Barcelona" })),
+  ];
+  const { spans, items } = buildCityPlanItems({ dayPlans, dayCount: 10, fallbackCity: "Spain" });
+  assert.deepEqual(spans.map((s) => s.city), ["Madrid", "Seville", "Barcelona"]);
+  const hotels = items.filter((i) => i.category === "hotel");
+  assert.deepEqual(hotels.map((h) => [h.title, h.dayIndex]), [
+    ["Stay in Madrid", 0],
+    ["Stay in Seville", 4],
+    ["Stay in Barcelona", 7],
+  ]);
+  const travel = items.filter((i) => i.category === "transport");
+  assert.deepEqual(travel.map((t) => [t.title, t.dayIndex, t.kind]), [
+    ["Travel to Seville", 4, "activity"],
+    ["Travel to Barcelona", 7, "activity"],
+  ]);
+  const back = buildCityPlanItems({
+    dayPlans: [{ city: "Tokyo" }, { city: "Kyoto" }, { city: "Tokyo" }],
+    dayCount: 3,
+    fallbackCity: "Japan",
+  });
+  assert.equal(back.items.filter((i) => i.category === "hotel").length, 3);
+  assert.equal(back.items.filter((i) => i.title === "Travel to Tokyo").length, 1);
 });
 
 test("10 days Rome Dec 22-31 is an exact dated trip", () => {
@@ -201,14 +300,15 @@ function stop(day, category, title, start, end) {
 }
 
 /** Routes a stubbed Gemini by the schema it is asked for: skeleton, day chunk or single call. */
-function stubPipeline({ skeleton, single, failChunkOnce = false, dropDays = [] }) {
+function stubPipeline({ skeleton, single, failChunkOnce = false, dropDays = [], thinDays = [] }) {
   const calls = [];
   let failed = false;
   globalThis.fetch = async (url, options) => {
     const body = JSON.parse(options.body);
     const props = body.generationConfig.responseSchema.properties;
     let out;
-    if (props.hotel) {
+    // Skeleton is { tripName, destination, days } — no items, no intent.
+    if (props.days && !props.items) {
       calls.push({ kind: "skeleton", body });
       out = skeleton;
     } else if (!props.intent) {
@@ -222,6 +322,10 @@ function stubPipeline({ skeleton, single, failChunkOnce = false, dropDays = [] }
       const items = [];
       for (const d of days) {
         if (days.length > 1 && dropDays.includes(d)) continue;
+        if (days.length > 1 && thinDays.includes(d)) {
+          items.push(stop(d, "bar", `Only ${d}`, "20:00", "21:00"));
+          continue;
+        }
         items.push(
           stop(d, "cafe", `Cafe ${d}`, "09:00", "10:00"),
           stop(d, "restaurant", `Lunch ${d}`, "12:30", "13:30"),
@@ -266,7 +370,11 @@ test("handler: explicit 10 days Rome Dec 22-31 is one itinerary of exactly 10 da
   assert.deepEqual(calls.map((c) => c.kind), ["skeleton", "chunk", "chunk"]);
   assert.deepEqual(calls[1].days, [0, 1, 2, 3, 4]);
   assert.deepEqual(calls[2].days, [5, 6, 7, 8, 9]);
-  for (const c of calls) assert.equal(c.body.generationConfig.thinkingConfig.thinkingLevel, "low");
+  assert.equal(calls[0].body.generationConfig.thinkingConfig.thinkingLevel, "minimal");
+  assert.equal(calls[0].body.generationConfig.maxOutputTokens, 1024);
+  const skProps = Object.keys(calls[0].body.generationConfig.responseSchema.properties);
+  assert.deepEqual(skProps.sort(), ["days", "destination", "tripName"]);
+  for (const c of calls.slice(1)) assert.equal(c.body.generationConfig.thinkingConfig.thinkingLevel, "low");
   const { trip, tripIntent, items } = res.payload;
   assert.match(trip.startDate, /-12-22$/);
   assert.match(trip.endDate, /-12-31$/);
@@ -405,4 +513,82 @@ test("handler: conflicting length and dates clarify instead of picking one", asy
   assert.equal(res.payload.partialIntent.destination, "Rome");
   assert.equal(res.payload.partialIntent.lengthConflict.stated, 5);
   assert.equal(res.payload.partialIntent.lengthConflict.span, 8);
+  assert.ok(res.payload.questions[0].options.length >= 2);
+});
+
+test("handler: a one-stop last day is repaired and satisfied only after it clears the minimum", async () => {
+  const calls = stubPipeline({ skeleton: SKELETON(10), thinDays: [9] });
+  const res = makeRes();
+  await handler({ method: "POST", headers: {}, body: { mode: "create_trip", text: "10 days Rome Dec 22-31" } }, res);
+  assert.equal(res.statusCode, 200);
+  assert.ok(calls.some((c) => c.kind === "chunk" && c.days.length === 1 && c.days[0] === 9));
+  const last = res.payload.items.filter(
+    (i) => i.kind === "activity" && i.category !== "hotel" && i.category !== "transport" && i.dayIndex === 9
+  );
+  assert.ok(last.length >= 2);
+  assert.equal(res.payload.tripIntent.satisfied, true);
+});
+
+test("handler: somewhere warm returns destination ideas and keeps the cue", async () => {
+  const single = {
+    intent: "destination_discovery",
+    clarificationNeeded: false,
+    clarificationPrompt: "",
+    trip: { name: "Warm holidays", destination: "", isDatesSet: false, startDate: null, endDate: null, unscheduledDaysCount: 1, summary: "", confidence: 0.5 },
+    items: [stop(0, "other", "Canary Islands", null, null), stop(0, "beach", "Phuket", null, null)],
+  };
+  const calls = stubPipeline({ single });
+  const res = makeRes();
+  await handler(
+    { method: "POST", headers: {}, body: { mode: "create_trip", text: "I want a 10 day trip for the holidays, somewhere warm" } },
+    res
+  );
+  assert.equal(res.statusCode, 200);
+  assert.notEqual(res.payload.mode, "clarify");
+  assert.equal(res.payload.routing.deliverable, "destinations");
+  assert.equal(res.payload.routing.isRecommendation, true);
+  assert.ok(res.payload.items.every((i) => i.kind === "place"));
+  const msg = calls[0].body.contents[0].parts[0].text;
+  assert.match(msg, /warm/i);
+  assert.match(msg, /late December/);
+  const itemSchema = calls[0].body.generationConfig.responseSchema.properties.items;
+  assert.equal(itemSchema.minItems, undefined);
+  assert.equal(itemSchema.items.properties.category.enum, undefined);
+});
+
+test("handler: multi-city skeleton assigns a stay per city, a travel leg, and per-chunk exclusions", async () => {
+  const skeleton = SKELETON(6, {
+    days: [
+      { city: "Madrid", anchors: ["Prado"] },
+      { city: "Madrid", anchors: ["Retiro"] },
+      { city: "Madrid", anchors: ["Plaza Mayor"] },
+      { city: "Seville", anchors: ["Alcazar"] },
+      { city: "Seville", anchors: ["Cathedral of Seville"] },
+      { city: "Barcelona", anchors: ["Sagrada Familia"] },
+    ],
+  });
+  const calls = stubPipeline({ skeleton });
+  const res = makeRes();
+  await handler(
+    { method: "POST", headers: {}, body: { mode: "create_trip", text: "Plan a 6 day trip to Spain" } },
+    res
+  );
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.payload.routing.deliverable, "full_itinerary");
+  const titles = res.payload.items.map((i) => i.title);
+  assert.ok(titles.includes("Stay in Madrid"));
+  assert.ok(titles.includes("Stay in Seville"));
+  assert.ok(titles.includes("Stay in Barcelona"));
+  const travel = res.payload.items.filter((i) => i.category === "transport");
+  assert.deepEqual(travel.map((t) => t.title), ["Travel to Seville", "Travel to Barcelona"]);
+  assert.ok(travel.every((t) => t.kind === "activity"));
+  const chunks = calls.filter((c) => c.kind === "chunk");
+  assert.equal(chunks.length, 2);
+  const firstMsg = JSON.parse(chunks[0].body.contents[0].parts[0].text);
+  const secondMsg = JSON.parse(chunks[1].body.contents[0].parts[0].text);
+  assert.ok(firstMsg.doNotUse.includes("Alcazar"));
+  assert.ok(firstMsg.doNotUse.includes("Sagrada Familia"));
+  assert.ok(!firstMsg.doNotUse.includes("Prado"));
+  assert.ok(secondMsg.doNotUse.includes("Prado"));
+  assert.deepEqual(firstMsg.days.map((d) => d.anchors[0]), ["Prado", "Retiro", "Plaza Mayor"]);
 });

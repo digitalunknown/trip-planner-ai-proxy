@@ -13,12 +13,13 @@ import {
   inferDays,
   validateAgainstIntent,
   repairTripDates,
-  minStopsPerDay,
   readClarificationAnswers,
   resolvedDestination,
   buildClarification,
   partialIntentView,
   clarificationPromptNote,
+  isAmbiguousHoliday,
+  openDestinationIdeas,
 } from "../lib/tripIntent.js";
 import {
   CHUNK_MIN_DAYS,
@@ -27,6 +28,8 @@ import {
   buildDayChunkSystemPrompt,
   runChunkedCreateTrip,
   fillDays,
+  dedupeStops,
+  cleanMixedScriptTitle,
 } from "../lib/createTripPipeline.js";
 /**
  * TripStacks AI backend — POST /api/ai
@@ -58,8 +61,8 @@ const DEFAULT_THINKING_LEVELS = {
   // so a full trip drops to "low".
   // Compare medium vs low with the existing server switch GEMINI_THINKING_LEVELS_JSON,
   // e.g. {"create_trip":"medium"}. There is no client per-request thinking field.
-  // That override applies to the single-call path. Skeleton and day-chunk calls
-  // stay pinned to low in lib/createTripPipeline.js.
+  // That override applies to the single-call path. Day-chunk calls stay pinned
+  // to low. The skeleton call uses thinking "minimal" (see createTripPipeline).
   create_trip: "low",
 };
 
@@ -280,30 +283,36 @@ const RECOMMENDATION_INTENTS = [
  * `includeTripShell` keeps create_trip callers working — that client path
  * treats a missing trip as a hard failure, so we hand back a region-level
  * shell alongside the picks and let `routing` tell newer clients the truth.
+ *
+ * The item schema is deliberately small. Gemini 400s this shape with
+ * "constraint that has too many states" when an array item carries an enum
+ * (category, kind) together with minItems — the serving automaton multiplies
+ * those constraints. The count and the allowed categories stay in the prompt.
+ * The proxy fills kind, id, and the other constant fields in sanitizeItem.
+ * `minItems` is accepted and ignored so a caller cannot reintroduce the floor.
  */
 function buildRecommendationSchema(plan, minItems = 0, { includeTripShell = false } = {}) {
-  const floor = Math.max(0, Math.min(Number(minItems) || 0, 12));
-  const categories =
-    DELIVERABLE_CATEGORIES[plan?.deliverable] ?? PLACE_FINDER_CATEGORIES;
+  void plan;
+  void minItems;
 
   const itemsSchema = {
     type: "array",
     items: {
       type: "object",
       properties: {
-        kind: { type: "string", enum: ["place"] },
-        ...baseItemProperties(),
-        category: { type: "string", enum: categories },
-        // Distance from the user's origin, so the answer is auditable.
+        title: { type: "string" },
+        location: { type: "string" },
+        notes: { type: "string" },
+        // Free string, not an enum. See the comment above.
+        category: { type: "string" },
+        latitude: { type: "number", nullable: true },
+        longitude: { type: "number", nullable: true },
         travelMilesFromOrigin: { type: "number", nullable: true },
         travelTimeFromOrigin: { type: "string", nullable: true },
       },
-      required: ["kind", "category", ...BASE_REQUIRED.filter((k) => k !== "category")],
+      required: ["title", "location", "notes", "category"],
     },
   };
-  if (floor > 0) {
-    itemsSchema.minItems = floor;
-  }
 
   const properties = {
     intent: { type: "string", enum: RECOMMENDATION_INTENTS },
@@ -708,11 +717,18 @@ Each item is a PLACE YOU TRAVEL TO, not a restaurant or a single building.
 Good: "Mendocino, CA", "Shenandoah National Park, VA", "Galena, IL".
 Bad: a cafe, a hotel, a museum, or ten venues all inside one city.
 Every item must be a DIFFERENT destination — never two entries in the same town.
-Use title = the destination name, subtitle = a 3–6 word hook ("coastal cliffs and wineries"),
-notes = one short sentence on why it's worth the drive and what it's known for.
+Use title = the destination name, notes = one short sentence on why it's worth the trip and what it's known for.
 Set category to "other" for towns/regions, or park/beach/viewpoint/attraction when the destination IS that feature.
 `
       : "";
+  const preferenceRules = plan?.preferenceCues?.length
+    ? `
+## Preferences (HARD)
+The user did not name a city. They asked for: ${plan.preferenceCues.join(", ")}.
+Every pick must honor that cue. Do not drop it, and do not ask them to name a place.
+${plan.seasonHint ? `Season to assume: ${plan.seasonHint}. Choose places that are a good match then.` : ""}
+`
+    : "";
 
   const seasonRules = `
 ## Dates and season
@@ -747,7 +763,7 @@ stay, every item is a stay. If they asked where to go, every item is a destinati
 Do not mix in other kinds "for completeness".
 
 ${buildGeoAnchorInstructions(plan)}
-${destinationRules}${seasonRules}
+${destinationRules}${preferenceRules}${seasonRules}
 ## Count (HARD)
 Return exactly ${count} items unless clarificationNeeded=true (then items=[]).
 Each must be real, specific, and named — never a category, a vague area, or a tip.
@@ -1252,7 +1268,7 @@ function detectDeliverable(text) {
  * 1. geoScope — is a destination named, or is this a search around a point?
  * 2. deliverable — a full itinerary, or just one kind of recommendation?
  */
-function resolveAskPlan({ mode, text, tripContext, origin }) {
+function resolveAskPlan({ mode, text, tripContext, origin, answers = null }) {
   const raw = safeString(text);
   const radius = parseTravelRadius(raw);
   // Internal refill prompts state their intent outright ("Intent=full_itinerary").
@@ -1321,12 +1337,34 @@ function resolveAskPlan({ mode, text, tripContext, origin }) {
     deliverable = DELIVERABLES.DESTINATIONS;
   }
 
+  // "Somewhere warm" / "somewhere to ski" names a preference, not a city.
+  // Asking "where?" drops the cue. Return destination ideas that honor it.
+  // A refill that declares Intent=full_itinerary is never reclassified.
+  const preference = openDestinationIdeas({
+    text: raw,
+    answers,
+    contextDestination: tripContext?.destination,
+  });
+  const openPreference = preference.open && declaredIntent !== "full_itinerary" && geoScope !== "origin_radius";
+  if (openPreference && deliverable === DELIVERABLES.FULL_ITINERARY) {
+    deliverable = DELIVERABLES.DESTINATIONS;
+  }
+  const preferenceCues = openPreference || deliverable === DELIVERABLES.DESTINATIONS
+    ? preference.cues
+    : [];
+  const seasonHint =
+    preferenceCues.length && isAmbiguousHoliday(raw) && !answers?.holiday
+      ? "late December"
+      : null;
+
   const isRecommendation = RECOMMENDATION_DELIVERABLES.has(deliverable);
 
   return {
     geoScope,
     deliverable,
     isRecommendation,
+    preferenceCues,
+    seasonHint,
     radius,
     // Only measure against the origin when the radius is actually relative to
     // it; "within 30 miles of Chicago" must not be checked against the device.
@@ -1387,6 +1425,14 @@ function enforceRecommendationAsk(text, plan, count) {
           ? `Every pick must be within about ${plan.radius.miles} miles of ${label}.`
           : `Anchor every pick near ${label}.`
     );
+  }
+  if (plan?.preferenceCues?.length) {
+    lines.push(
+      `Honor these preferences on every pick: ${plan.preferenceCues.join(", ")}. Do not drop them.`
+    );
+  }
+  if (plan?.seasonHint) {
+    lines.push(`The dates were not exact. Assume ${plan.seasonHint} when judging weather and what is open.`);
   }
   lines.push("Include latitude and longitude on every item.");
   return lines.join("\n");
@@ -2026,8 +2072,10 @@ function redistributeCreateTripItems(items, dayCount) {
 
   const isHotel = (item) =>
     item.kind === "activity" && safeString(item.category).toLowerCase() === "hotel";
+  const isTransport = (item) =>
+    item.kind === "activity" && safeString(item.category).toLowerCase() === "transport";
   const isDayScoped = (item) =>
-    item.kind === "activity" && !isHotel(item);
+    item.kind === "activity" && !isHotel(item) && !isTransport(item);
 
   const dayScoped = items.filter(isDayScoped);
   if (dayScoped.length === 0) return items;
@@ -2043,10 +2091,24 @@ function redistributeCreateTripItems(items, dayCount) {
   if (!needsRedistribute) return items;
 
   let slot = 0;
+  const hotelCount = items.filter(isHotel).length;
   for (const item of items) {
-    if (item.kind === "checklist" || item.kind === "reminder" || isHotel(item)) {
+    if (item.kind === "checklist" || item.kind === "reminder") {
       item.dayIndex = 0;
       item.dayLabel = "Day 1";
+      continue;
+    }
+    // One hotel stays on day 0. A hotel per city keeps the day the span starts on.
+    if (isHotel(item)) {
+      if (hotelCount <= 1 || item.dayIndex == null) {
+        item.dayIndex = 0;
+        item.dayLabel = "Day 1";
+      }
+      continue;
+    }
+    if (isTransport(item)) {
+      if (item.dayIndex == null) item.dayIndex = 0;
+      item.dayLabel = `Day ${item.dayIndex + 1}`;
       continue;
     }
     if (!isDayScoped(item)) {
@@ -2083,6 +2145,8 @@ function sanitizeItem(item, mode) {
     dayIndex = parseDayIndexFromLabel(item.dayLabel);
   }
 
+  const rawCategory = safeString(item.category).toLowerCase();
+  const cleanedTitle = cleanMixedScriptTitle(safeString(item.title));
   const clean = {
     id: typeof item.id === "string" && item.id.length > 0 ? item.id : cryptoRandomId(),
     kind,
@@ -2090,7 +2154,7 @@ function sanitizeItem(item, mode) {
     dayID: null,
     dayIndex,
     dayLabel: safeString(item.dayLabel),
-    title: safeString(item.title),
+    title: cleanedTitle || (kind === "checklist" || kind === "reminder" || kind === "flight" ? safeString(item.title) : ""),
     subtitle: safeString(item.subtitle),
     location: safeString(item.location),
     notes: safeString(item.notes),
@@ -2135,14 +2199,23 @@ function sanitizeItem(item, mode) {
     if (typeof item.confidence !== "number") clean.confidence = 0.8;
   }
 
-  // Venue-like activities should keep a category for UI sectioning.
+  // "transport" is not a Gemini category. The proxy emits it for city changes.
+  // The app renders it as an activity (there is no ground-transport kind).
   if (
+    (mode === "create_trip" || mode === "plan_day") &&
+    clean.kind === "activity" &&
+    rawCategory === "transport"
+  ) {
+    clean.category = "transport";
+  } else if (
     (mode === "create_trip" || mode === "plan_day") &&
     clean.kind === "activity" &&
     !clean.category
   ) {
     clean.category = "attraction";
   }
+
+  if ((clean.kind === "activity" || clean.kind === "place") && !clean.title.trim()) return null;
 
   return clean;
 }
@@ -2360,12 +2433,16 @@ export default async function handler(req, res) {
     // body.requireItinerary is accepted for older clients and ignored for routing.
     // Intent wins: "where should we go" stays destination ideas, a food or stays
     // list stays that list, and a trip that names a destination is an itinerary
-    // with or without the flag.
+    // with or without the flag. A no-destination ask with a preference cue
+    // ("somewhere warm") is ideas too — even when a day count is attached.
+    const clarificationAnswersEarly =
+      mode === "create_trip" ? readClarificationAnswers(body?.clarificationAnswers) : null;
     const askPlan = resolveAskPlan({
       mode,
       text: askText,
       tripContext,
       origin,
+      answers: clarificationAnswersEarly,
     });
     const isRecommendation = askPlan.isRecommendation;
     // Only create_trip needs rerouting: it is the mode that turns a discovery ask
@@ -2487,8 +2564,7 @@ export default async function handler(req, res) {
     // "the holidays", a plan with no destination, or a day count that disagrees
     // with explicit dates is a clarify response — we do not guess.
     // Discovery ("where should we go") is not a plan, so it is not asked to clarify.
-    const clarificationAnswers =
-      mode === "create_trip" ? readClarificationAnswers(body?.clarificationAnswers) : null;
+    const clarificationAnswers = clarificationAnswersEarly;
     const explicitRange =
       mode === "create_trip" && !usesRecommendationPrompt
         ? extractTripDateRangeFromText(askText, referenceDate)
@@ -2502,7 +2578,7 @@ export default async function handler(req, res) {
         ? resolvedDestination(askText, clarificationAnswers, tripContext?.destination)
         : null;
     if (tripIntent) {
-      const questions = buildClarification({ intent: tripIntent, destination });
+      const questions = buildClarification({ intent: tripIntent, destination, text: askText });
       if (questions.length) {
         console.log(
           JSON.stringify({
@@ -2891,7 +2967,6 @@ export default async function handler(req, res) {
         const chunked = await runChunkedCreateTrip({
           callGemini,
           userMessage: chunkBase,
-          intents: CREATE_TRIP_INTENTS,
           dayCount: chunkDayCount,
           pace: tripIntent?.pace,
           travelers: tripIntent?.travelers,
@@ -2899,6 +2974,7 @@ export default async function handler(req, res) {
           skeletonSystem: buildSkeletonSystemPrompt({ dayCount: chunkDayCount }),
           chunkSystem,
           ask: plannedAsk,
+          namedStay,
           hasBudget: () => remainingMs() >= 12_000,
           log: (e) => console.log(JSON.stringify(e)),
         });
@@ -3294,12 +3370,19 @@ export default async function handler(req, res) {
           )
         : [];
       cleanedItems = applyNamedStayToItems(cleanedItems, extractNamedStay(rawUserText), trip);
+      // Same venue written by two parallel chunks (or twice in one call) is dropped
+      // here. The refill below replaces the stop the duplicate took with it.
+      const deduped = dedupeStops(cleanedItems);
+      cleanedItems = deduped.items;
       let validation = tripIntent
         ? validateAgainstIntent(cleanedItems, tripIntent, dayCount)
         : null;
-      // Repair: generate only the days that came back empty, in parallel, rather than
-      // re-running the whole trip.
-      if (validation && validation.emptyDays.length > 0 && remainingMs() >= 12_000) {
+      const shortDays = validation
+        ? [...new Set([...validation.emptyDays, ...validation.thinDays])].sort((a, b) => a - b)
+        : [];
+      // Repair days with no stops and days under the per-day minimum, including
+      // arrival and departure days. One targeted call, not a full re-plan.
+      if (shortDays.length > 0 && remainingMs() >= 12_000) {
         try {
           const hotelTitle = cleanedItems.find(
             (i) => i.kind === "activity" && safeString(i.category).toLowerCase() === "hotel"
@@ -3309,7 +3392,7 @@ export default async function handler(req, res) {
             userMessage: { ...userMessage, text: plannedAsk },
             trip,
             hotelTitle,
-            emptyDays: validation.emptyDays,
+            emptyDays: shortDays,
             dayCount,
             stopsGuide,
             pace: tripIntent.pace,
@@ -3317,13 +3400,14 @@ export default async function handler(req, res) {
             chunkSystem,
             ask: plannedAsk,
             avoidTitles: cleanedItems.map((i) => i.title),
+            dayPlans: firstCall?.dayPlans || null,
           });
           const extra = filled.map((item) => sanitizeItem(item, "create_trip")).filter(Boolean);
           console.log(
-            JSON.stringify({ event: "empty_days_filled", emptyDays: validation.emptyDays, added: extra.length })
+            JSON.stringify({ event: "short_days_filled", shortDays, added: extra.length })
           );
           if (extra.length) {
-            cleanedItems = [...cleanedItems, ...extra];
+            cleanedItems = dedupeStops([...cleanedItems, ...extra]).items;
             validation = validateAgainstIntent(cleanedItems, tripIntent, dayCount);
           }
         } catch (err) {

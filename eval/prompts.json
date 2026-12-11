@@ -111,7 +111,7 @@
   "id": "nodest_holiday",
   "text": "I want a 10 day trip for the holidays, somewhere warm",
   "days": 10,
-  "expect": "clarify"
+  "expect": "ideas"
  },
  {
   "id": "14days",
