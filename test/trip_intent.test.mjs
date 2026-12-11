@@ -23,6 +23,11 @@ import {
   buildCityPlanItems,
   cleanMixedScriptTitle,
   normalizeVenueName,
+  mergeShortBases,
+  planTravelLeg,
+  shiftStopsAfterTravel,
+  buildSkeletonSystemPrompt,
+  minNightsPerBase,
 } from "../lib/createTripPipeline.js";
 
 const handler = (await import("../api/ai.js")).default;
@@ -149,7 +154,7 @@ test("arrival and departure days use a lighter minimum and still count", () => {
   assert.deepEqual(v.thinDays, [0, 13]);
   assert.deepEqual(v.emptyDays, []);
   assert.equal(v.ok, false);
-  const travel = { kind: "activity", category: "transport", dayIndex: 13, title: "Travel to Athens" };
+  const travel = { kind: "activity", category: "other", dayIndex: 13, title: "Train to Athens" };
   const withTravel = validateAgainstIntent([...items, travel], { days: 14, pace: "balanced" }, 14);
   assert.deepEqual(withTravel.thinDays, [0, 13]);
 });
@@ -183,6 +188,21 @@ test("duplicate venues collapse by name and by pin, and the day is left short", 
     { kind: "activity", category: "restaurant", dayIndex: 1, title: "Lunch B", latitude: null, longitude: null },
   ]);
   assert.equal(unlocated.items.length, 2);
+  const duomo = dedupeStops([
+    { kind: "activity", category: "attraction", dayIndex: 2, title: "Milan Cathedral", location: "Piazza del Duomo, Milan" },
+    { kind: "activity", category: "attraction", dayIndex: 8, title: "Piazza del Duomo", location: "Milan" },
+    { kind: "activity", category: "attraction", dayIndex: 3, title: "Duomo di Milano", location: "Milan" },
+    { kind: "activity", category: "attraction", dayIndex: 4, title: "Seville Cathedral", location: "Seville" },
+    { kind: "activity", category: "attraction", dayIndex: 5, title: "Piazza del Duomo", location: "Milan" },
+  ]);
+  const duomoTitles = duomo.items.map((i) => i.title);
+  assert.equal(duomoTitles.filter((t) => /duomo|milan cathedral/i.test(t)).length, 1);
+  assert.ok(duomoTitles.includes("Seville Cathedral"));
+  const bare = dedupeStops([
+    { kind: "activity", category: "attraction", dayIndex: 0, title: "Milan Cathedral" },
+    { kind: "activity", category: "attraction", dayIndex: 1, title: "Piazza del Duomo" },
+  ]);
+  assert.equal(bare.items.length, 1);
 });
 
 test("mixed-script garbage in a name is dropped, a real side is kept", () => {
@@ -192,32 +212,159 @@ test("mixed-script garbage in a name is dropped, a real side is kept", () => {
   assert.equal(cleanMixedScriptTitle("浅草寺"), "浅草寺");
 });
 
-test("multi-city spans get a stay per city and a travel leg on the change", () => {
+test("multi-city spans get a named stay per city and a timed travel leg", () => {
   const dayPlans = [
     ...Array.from({ length: 4 }, () => ({ city: "Madrid" })),
     ...Array.from({ length: 3 }, () => ({ city: "Seville" })),
     ...Array.from({ length: 3 }, () => ({ city: "Barcelona" })),
   ];
-  const { spans, items } = buildCityPlanItems({ dayPlans, dayCount: 10, fallbackCity: "Spain" });
+  const { spans, items } = buildCityPlanItems({
+    dayPlans,
+    dayCount: 10,
+    fallbackCity: "Spain",
+    chunkHotels: [
+      { dayIndex: 0, title: "Hotel Palace", location: "Centro, Madrid", latitude: 40.4168, longitude: -3.7038, category: "hotel" },
+      { dayIndex: 4, title: "Hotel Alfonso XIII", location: "Seville", latitude: 37.3891, longitude: -5.9845, category: "hotel" },
+      { dayIndex: 7, title: "Hotel Neri", location: "Barcelona", latitude: 41.3874, longitude: 2.1686, category: "hotel" },
+    ],
+  });
   assert.deepEqual(spans.map((s) => s.city), ["Madrid", "Seville", "Barcelona"]);
   const hotels = items.filter((i) => i.category === "hotel");
   assert.deepEqual(hotels.map((h) => [h.title, h.dayIndex]), [
-    ["Stay in Madrid", 0],
-    ["Stay in Seville", 4],
-    ["Stay in Barcelona", 7],
+    ["Hotel Palace", 0],
+    ["Hotel Alfonso XIII", 4],
+    ["Hotel Neri", 7],
   ]);
-  const travel = items.filter((i) => i.category === "transport");
-  assert.deepEqual(travel.map((t) => [t.title, t.dayIndex, t.kind]), [
-    ["Travel to Seville", 4, "activity"],
-    ["Travel to Barcelona", 7, "activity"],
+  assert.match(hotels[0].notes, /^Base for days 1-4\.$/);
+  assert.match(hotels[1].notes, /^Base for days 5-7\.$/);
+  const travel = items.filter((i) => i.kind === "flight" || /^(?:Train|Drive|Flight) to /.test(i.title));
+  assert.deepEqual(travel.map((t) => [t.title, t.dayIndex]), [
+    ["Train to Seville", 4],
+    ["Flight to Barcelona", 7],
   ]);
+  assert.equal(travel[0].kind, "activity");
+  assert.equal(travel[0].category, "other");
+  assert.equal(travel[0].startTime, "08:00");
+  assert.notEqual(travel[0].endTime, "11:00");
+  assert.equal(travel[1].kind, "flight");
+  assert.equal(travel[1].flightFromCode, "Seville");
+  assert.equal(travel[1].flightToCode, "Barcelona");
+  const fallback = buildCityPlanItems({
+    dayPlans: [{ city: "Madrid" }, { city: "Madrid" }, { city: "Madrid" }, { city: "Bilbao" }],
+    dayCount: 4,
+    fallbackCity: "Spain",
+  });
+  const stays = fallback.items.filter((i) => i.category === "hotel");
+  assert.equal(stays[0].title, "Stay in Madrid");
+  assert.match(stays[0].notes, /^Base for days 1-3\.$/);
+  assert.equal(stays[1].title, "Stay in Bilbao");
+  assert.match(stays[1].notes, /^Base for day 4\.$/);
   const back = buildCityPlanItems({
     dayPlans: [{ city: "Tokyo" }, { city: "Kyoto" }, { city: "Tokyo" }],
     dayCount: 3,
     fallbackCity: "Japan",
   });
   assert.equal(back.items.filter((i) => i.category === "hotel").length, 3);
-  assert.equal(back.items.filter((i) => i.title === "Travel to Tokyo").length, 1);
+  assert.equal(back.items.filter((i) => i.title === "Train to Tokyo").length, 1);
+});
+
+test("one-night bases fold into the neighbor; a two-night stay and a return night stay", () => {
+  const merged = mergeShortBases([
+    { city: "Tokyo", anchors: ["Senso-ji"] },
+    { city: "Tokyo", anchors: ["teamLab"] },
+    { city: "Nara", anchors: ["Todai-ji"] },
+    { city: "Kyoto", anchors: ["Fushimi"] },
+    { city: "Kyoto", anchors: ["Arashiyama"] },
+    { city: "Hakone", anchors: ["Lake Ashi"] },
+    { city: "Hakone", anchors: ["Onsen"] },
+  ]);
+  assert.equal(merged[2].city, "Tokyo");
+  assert.deepEqual(merged[2].anchors, ["Todai-ji"]);
+  assert.equal(merged[3].city, "Kyoto");
+  assert.equal(merged[5].city, "Hakone");
+  const back = mergeShortBases([
+    { city: "Tokyo", anchors: [] },
+    { city: "Tokyo", anchors: [] },
+    { city: "Kyoto", anchors: [] },
+    { city: "Kyoto", anchors: [] },
+    { city: "Tokyo", anchors: [] },
+  ]);
+  assert.equal(back[0].city, "Tokyo");
+  assert.equal(back[4].city, "Tokyo");
+  const arrival = mergeShortBases([
+    { city: "Tokyo", anchors: ["Senso-ji"] },
+    { city: "Kyoto", anchors: ["Fushimi"] },
+    { city: "Kyoto", anchors: ["Arashiyama"] },
+  ]);
+  assert.equal(arrival[0].city, "Tokyo");
+  assert.equal(arrival[1].city, "Kyoto");
+  assert.match(buildSkeletonSystemPrompt({ dayCount: 14, pace: "balanced" }), /at least 3 nights/);
+  assert.equal(minNightsPerBase("relaxed"), 4);
+  assert.equal(minNightsPerBase("packed"), 2);
+});
+
+test("travel duration follows distance, and the leg pushes that day's stops", () => {
+  const unknown = planTravelLeg("Madrid", "Seville", null, null);
+  assert.equal(unknown.mode, "train");
+  assert.equal(unknown.title, "Train to Seville");
+  assert.equal(unknown.startTime, "08:00");
+  assert.equal(unknown.endTime, "10:00");
+  assert.equal(unknown.category, "other");
+  const hop = planTravelLeg(
+    "Kyoto",
+    "Nara",
+    { latitude: 35.0, longitude: 135.0 },
+    { latitude: 35.05, longitude: 135.0 }
+  );
+  assert.equal(hop.mode, "drive");
+  assert.equal(hop.title, "Drive to Nara");
+  assert.ok(hop.minutes >= 30 && hop.minutes < 120);
+  const far = planTravelLeg(
+    "Madrid",
+    "New York",
+    { latitude: 40.4, longitude: -3.7 },
+    { latitude: 40.7, longitude: -74 }
+  );
+  assert.equal(far.mode, "flight");
+  assert.equal(far.kind, "flight");
+  assert.equal(far.title, "Flight to New York");
+  assert.ok(far.minutes >= 150);
+  const shifted = shiftStopsAfterTravel([
+    { kind: "flight", dayIndex: 1, title: "Flight to Lima", startTime: "08:00", endTime: "13:00" },
+    { kind: "activity", category: "museum", dayIndex: 1, title: "Larco", startTime: "09:00", endTime: "11:00" },
+    { kind: "activity", category: "restaurant", dayIndex: 1, title: "Lunch", startTime: "12:30", endTime: "13:30" },
+    { kind: "activity", category: "cafe", dayIndex: 0, title: "Cafe", startTime: "09:00", endTime: "10:00" },
+  ]);
+  assert.equal(shifted.find((i) => i.title === "Cafe").startTime, "09:00");
+  const larco = shifted.find((i) => i.title === "Larco");
+  assert.equal(larco.startTime, "13:15");
+  const lunch = shifted.find((i) => i.title === "Lunch");
+  assert.ok(lunch.startTime >= "15:15");
+});
+
+test("placeholder stays and missing meals fail satisfied; a named hotel with both meals does not", () => {
+  const day = (d) => [
+    { kind: "activity", category: "cafe", dayIndex: d, title: `Cafe ${d}`, startTime: "09:00", endTime: "10:00" },
+    { kind: "activity", category: "restaurant", dayIndex: d, title: `Lunch ${d}`, startTime: "12:30", endTime: "13:30" },
+    { kind: "activity", category: "restaurant", dayIndex: d, title: `Dinner ${d}`, startTime: "19:30", endTime: "21:00" },
+    { kind: "activity", category: "attraction", dayIndex: d, title: `Sight ${d}`, startTime: "15:00", endTime: "16:30" },
+  ];
+  const named = [
+    { kind: "activity", category: "hotel", dayIndex: 0, title: "Hotel Palace" },
+    ...day(0), ...day(1), ...day(2), ...day(3),
+  ];
+  assert.equal(validateAgainstIntent(named, { days: 4, pace: "balanced" }, 4).ok, true);
+  const placeholder = named.map((i) => (i.title === "Hotel Palace" ? { ...i, title: "Stay in Madrid" } : i));
+  const missingName = validateAgainstIntent(placeholder, { days: 4, pace: "balanced" }, 4);
+  assert.equal(missingName.ok, false);
+  assert.ok(missingName.issues.some((issue) => /placeholder/i.test(issue)));
+  const noLunch = named.filter((i) => !/Lunch [12]/.test(i.title));
+  const meals = validateAgainstIntent(noLunch, { days: 4, pace: "balanced" }, 4);
+  assert.deepEqual(meals.mealDays, [1, 2]);
+  assert.equal(meals.ok, false);
+  const relaxed = validateAgainstIntent(noLunch, { days: 4, pace: "relaxed" }, 4);
+  assert.deepEqual(relaxed.mealDays, []);
+  assert.equal(relaxed.ok, true);
 });
 
 test("10 days Rome Dec 22-31 is an exact dated trip", () => {
@@ -320,6 +467,11 @@ function stubPipeline({ skeleton, single, failChunkOnce = false, dropDays = [], 
         return { ok: false, status: 500, text: async () => "boom" };
       }
       const items = [];
+      if (Array.isArray(msg.hotelsRequested)) {
+        for (const h of msg.hotelsRequested) {
+          items.push(stop(h.dayIndex, "hotel", `Hotel ${h.city}`, null, null));
+        }
+      }
       for (const d of days) {
         if (days.length > 1 && dropDays.includes(d)) continue;
         if (days.length > 1 && thinDays.includes(d)) {
@@ -386,7 +538,10 @@ test("handler: explicit 10 days Rome Dec 22-31 is one itinerary of exactly 10 da
   for (let d = 0; d < 10; d++) {
     assert.equal(items.filter((i) => i.kind === "activity" && i.category !== "hotel" && i.dayIndex === d).length, 3);
   }
-  assert.ok(items.some((i) => i.category === "hotel" && i.title === "Hotel A"));
+  const hotel = items.find((i) => i.category === "hotel");
+  assert.ok(hotel);
+  assert.match(hotel.title, /^Hotel /);
+  assert.doesNotMatch(hotel.title, /^Stay in\b/);
   assert.ok(items.some((i) => i.kind === "checklist" && /Jacket/.test(i.checklistItemsText)));
   assert.equal(items.filter((i) => i.kind === "reminder").length, 2);
   const sample = items.find((i) => i.title === "Lunch 7");
@@ -576,12 +731,21 @@ test("handler: multi-city skeleton assigns a stay per city, a travel leg, and pe
   assert.equal(res.statusCode, 200);
   assert.equal(res.payload.routing.deliverable, "full_itinerary");
   const titles = res.payload.items.map((i) => i.title);
-  assert.ok(titles.includes("Stay in Madrid"));
-  assert.ok(titles.includes("Stay in Seville"));
-  assert.ok(titles.includes("Stay in Barcelona"));
-  const travel = res.payload.items.filter((i) => i.category === "transport");
-  assert.deepEqual(travel.map((t) => t.title), ["Travel to Seville", "Travel to Barcelona"]);
-  assert.ok(travel.every((t) => t.kind === "activity"));
+  assert.ok(titles.includes("Hotel Madrid"));
+  assert.ok(titles.includes("Hotel Seville"));
+  assert.equal(titles.some((t) => /^Stay in\b/.test(t)), false);
+  assert.equal(titles.includes("Hotel Barcelona"), false);
+  const madrid = res.payload.items.find((i) => i.title === "Hotel Madrid");
+  const seville = res.payload.items.find((i) => i.title === "Hotel Seville");
+  assert.match(madrid.notes, /^Base for days 1-3\.$/);
+  assert.match(seville.notes, /^Base for days 4-6\.$/);
+  const travel = res.payload.items.filter((i) => /^(?:Train|Drive|Flight) to /.test(i.title) || i.kind === "flight");
+  assert.deepEqual(travel.map((t) => t.title), ["Train to Seville"]);
+  assert.ok(travel.every((t) => t.kind === "activity" && t.category === "other"));
+  assert.equal(travel[0].startTime, "08:00");
+  assert.equal(travel[0].endTime, "10:00");
+  assert.equal(res.payload.tripIntent.satisfied, true);
+  assert.equal(calls.filter((c) => c.kind === "skeleton").length, 1);
   const chunks = calls.filter((c) => c.kind === "chunk");
   assert.equal(chunks.length, 2);
   const firstMsg = JSON.parse(chunks[0].body.contents[0].parts[0].text);
@@ -591,4 +755,23 @@ test("handler: multi-city skeleton assigns a stay per city, a travel leg, and pe
   assert.ok(!firstMsg.doNotUse.includes("Prado"));
   assert.ok(secondMsg.doNotUse.includes("Prado"));
   assert.deepEqual(firstMsg.days.map((d) => d.anchors[0]), ["Prado", "Retiro", "Plaza Mayor"]);
+  assert.deepEqual(firstMsg.hotelsRequested, [{ dayIndex: 0, city: "Madrid" }]);
+  assert.deepEqual(secondMsg.hotelsRequested, [{ dayIndex: 3, city: "Seville" }]);
+});
+
+test("handler: too many bases re-prompts the skeleton once", async () => {
+  const days = [];
+  for (const city of ["Lima", "Cusco", "Arequipa", "Puno", "Nazca", "Iquitos"]) {
+    days.push({ city, anchors: [`${city} museum`] }, { city, anchors: [`${city} market`] });
+  }
+  const calls = stubPipeline({ skeleton: SKELETON(12, { days }) });
+  const res = makeRes();
+  await handler(
+    { method: "POST", headers: {}, body: { mode: "create_trip", text: "Plan a 12 day trip to Peru" } },
+    res
+  );
+  assert.equal(res.statusCode, 200);
+  assert.equal(calls.filter((c) => c.kind === "skeleton").length, 2);
+  assert.equal(res.payload.tripIntent.satisfied, true);
+  assert.equal(res.payload.items.some((i) => /^Stay in\b/.test(i.title)), false);
 });

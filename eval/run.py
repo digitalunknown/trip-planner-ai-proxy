@@ -12,7 +12,7 @@ Each prompt has an "expect":
   ideas     — destination ideas (routing.deliverable destinations), not an itinerary
   clarify   — { mode: "clarify", questions, partialIntent } and no guessed trip
 """
-import json, sys, time, datetime as dt, urllib.request, concurrent.futures as cf
+import json, re, sys, time, datetime as dt, urllib.request, concurrent.futures as cf
 from pathlib import Path
 
 URL = sys.argv[1] if len(sys.argv) > 1 else "https://trip-planner-ai-proxy.vercel.app/api/ai"
@@ -66,9 +66,13 @@ def go(p):
     kind = outcome(d)
     it = d.get("items") or []
     tr = d.get("trip") or {}
+    travel = re.compile(r"^(?:train|bus|drive|flight|ferry|travel)\s+to\b", re.I)
     stops = [
         i for i in it
-        if isinstance(i, dict) and i.get("kind") == "activity" and i.get("category") not in ("hotel", "transport")
+        if isinstance(i, dict)
+        and i.get("kind") == "activity"
+        and i.get("category") not in ("hotel", "transport")
+        and not travel.match(str(i.get("title") or ""))
     ]
     per = {}
     for i in stops:
@@ -91,6 +95,10 @@ def go(p):
         "minStops": min(per.values()) if per else 0,
         "maxStops": max(per.values()) if per else 0,
         "hasHotel": any(isinstance(i, dict) and i.get("category") == "hotel" for i in it),
+        "placeholderStays": sum(
+            1 for i in it
+            if isinstance(i, dict) and i.get("category") == "hotel" and re.match(r"(?i)^stay in\b", str(i.get("title") or ""))
+        ),
         "nItems": len(it),
         "datesSet": tr.get("isDatesSet"),
         "start": tr.get("startDate"),

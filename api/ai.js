@@ -30,6 +30,7 @@ import {
   fillDays,
   dedupeStops,
   cleanMixedScriptTitle,
+  shiftStopsAfterTravel,
 } from "../lib/createTripPipeline.js";
 /**
  * TripStacks AI backend — POST /api/ai
@@ -2073,7 +2074,9 @@ function redistributeCreateTripItems(items, dayCount) {
   const isHotel = (item) =>
     item.kind === "activity" && safeString(item.category).toLowerCase() === "hotel";
   const isTransport = (item) =>
-    item.kind === "activity" && safeString(item.category).toLowerCase() === "transport";
+    item.kind === "flight" ||
+    /^(?:train|bus|drive|flight|ferry|travel)\s+to\b/i.test(safeString(item.title)) ||
+    (item.kind === "activity" && safeString(item.category).toLowerCase() === "transport");
   const isDayScoped = (item) =>
     item.kind === "activity" && !isHotel(item) && !isTransport(item);
 
@@ -2199,8 +2202,8 @@ function sanitizeItem(item, mode) {
     if (typeof item.confidence !== "number") clean.confidence = 0.8;
   }
 
-  // "transport" is not a Gemini category. The proxy emits it for city changes.
-  // The app renders it as an activity (there is no ground-transport kind).
+  // PlaceType has no transport. Ground legs use category "other" (map-pin).
+  // A legacy "transport" category is kept so it is not coerced to attraction.
   if (
     (mode === "create_trip" || mode === "plan_day") &&
     clean.kind === "activity" &&
@@ -2971,7 +2974,7 @@ export default async function handler(req, res) {
           pace: tripIntent?.pace,
           travelers: tripIntent?.travelers,
           stopsGuide,
-          skeletonSystem: buildSkeletonSystemPrompt({ dayCount: chunkDayCount }),
+          skeletonSystem: buildSkeletonSystemPrompt({ dayCount: chunkDayCount, pace: tripIntent?.pace }),
           chunkSystem,
           ask: plannedAsk,
           namedStay,
@@ -3378,10 +3381,10 @@ export default async function handler(req, res) {
         ? validateAgainstIntent(cleanedItems, tripIntent, dayCount)
         : null;
       const shortDays = validation
-        ? [...new Set([...validation.emptyDays, ...validation.thinDays])].sort((a, b) => a - b)
+        ? [...new Set([...validation.emptyDays, ...validation.thinDays, ...(validation.mealDays || [])])].sort((a, b) => a - b)
         : [];
-      // Repair days with no stops and days under the per-day minimum, including
-      // arrival and departure days. One targeted call, not a full re-plan.
+      // Repair empty days, days under the per-day minimum, and full balanced/packed
+      // days missing lunch or dinner. One targeted call, not a full re-plan.
       if (shortDays.length > 0 && remainingMs() >= 12_000) {
         try {
           const hotelTitle = cleanedItems.find(
@@ -3420,6 +3423,10 @@ export default async function handler(req, res) {
         );
       }
       const untimedBeforeLayout = countUntimedStops(cleanedItems);
+      // A flight is not on the stop timeline, so move that day's stops past
+      // the leg before layout. Ground legs are activities and layout pushes
+      // overlaps, but the same shift keeps both kinds consistent.
+      cleanedItems = shiftStopsAfterTravel(cleanedItems);
       // Deterministic pass: each day morning → night, no overlaps, no
       // "start your day" stop at 8:45 PM.
       cleanedItems = layoutItinerary(cleanedItems);
