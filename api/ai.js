@@ -8,6 +8,38 @@ import {
 } from "../lib/auth.js";
 import { loadConfig } from "../lib/config.js";
 import { layoutItinerary, countUntimedStops } from "../lib/itineraryLayout.js";
+import {
+  extractTripIntent,
+  inferDays,
+  validateAgainstIntent,
+  repairTripDates,
+  readClarificationAnswers,
+  resolvedDestination,
+  buildClarification,
+  partialIntentView,
+  clarificationPromptNote,
+  isAmbiguousHoliday,
+  openDestinationIdeas,
+  continentOnlyAsk,
+  modeFromAsk,
+  asksForRoadTrip,
+} from "../lib/tripIntent.js";
+import {
+  CHUNK_MIN_DAYS,
+  buildCompactCreateTripSchema,
+  buildSkeletonSystemPrompt,
+  buildDayChunkSystemPrompt,
+  runChunkedCreateTrip,
+  fillDays,
+  dedupeStops,
+  cleanMixedScriptTitle,
+  shiftStopsAfterTravel,
+  addDayTripTravel,
+  dropExtraDinners,
+  dropExtraLunches,
+  dropStrayHotels,
+  applyScheduleConstraints,
+} from "../lib/createTripPipeline.js";
 /**
  * TripStacks AI backend — POST /api/ai
  *
@@ -23,7 +55,7 @@ import { layoutItinerary, countUntimedStops } from "../lib/itineraryLayout.js";
 const DEFAULT_MODEL = "gemini-3.6-flash";
 
 // Gemini bills thinking tokens as output, so the thinking level is the biggest cost
-// lever. Small actions get "low"; a full trip keeps "medium" (the 3.6 Flash default).
+// lever. Small actions and full trips get "low" (a trip was "medium" until Dec 2026).
 // Override per mode with GEMINI_THINKING_LEVELS_JSON, e.g.
 //   {"plan_day":"medium","create_trip":"high"}
 // A mode set to "default" (or "off") sends no thinkingConfig, so Gemini's own
@@ -33,7 +65,14 @@ const DEFAULT_THINKING_LEVELS = {
   plan_day: "low",
   place_finder: "low",
   recommendations: "low",
-  create_trip: "medium",
+  // Measured Dec 10 2026: medium thinking spent 1.9–3.1k tokens (~8–12 s) before
+  // a single item was written. The schema and prompt already carry the structure,
+  // so a full trip drops to "low".
+  // Compare medium vs low with the existing server switch GEMINI_THINKING_LEVELS_JSON,
+  // e.g. {"create_trip":"medium"}. There is no client per-request thinking field.
+  // That override applies to the single-call path. Day-chunk calls stay pinned
+  // to low. The skeleton call uses thinking "minimal" (see createTripPipeline).
+  create_trip: "low",
 };
 
 /**
@@ -253,30 +292,36 @@ const RECOMMENDATION_INTENTS = [
  * `includeTripShell` keeps create_trip callers working — that client path
  * treats a missing trip as a hard failure, so we hand back a region-level
  * shell alongside the picks and let `routing` tell newer clients the truth.
+ *
+ * The item schema is deliberately small. Gemini 400s this shape with
+ * "constraint that has too many states" when an array item carries an enum
+ * (category, kind) together with minItems — the serving automaton multiplies
+ * those constraints. The count and the allowed categories stay in the prompt.
+ * The proxy fills kind, id, and the other constant fields in sanitizeItem.
+ * `minItems` is accepted and ignored so a caller cannot reintroduce the floor.
  */
 function buildRecommendationSchema(plan, minItems = 0, { includeTripShell = false } = {}) {
-  const floor = Math.max(0, Math.min(Number(minItems) || 0, 12));
-  const categories =
-    DELIVERABLE_CATEGORIES[plan?.deliverable] ?? PLACE_FINDER_CATEGORIES;
+  void plan;
+  void minItems;
 
   const itemsSchema = {
     type: "array",
     items: {
       type: "object",
       properties: {
-        kind: { type: "string", enum: ["place"] },
-        ...baseItemProperties(),
-        category: { type: "string", enum: categories },
-        // Distance from the user's origin, so the answer is auditable.
+        title: { type: "string" },
+        location: { type: "string" },
+        notes: { type: "string" },
+        // Free string, not an enum. See the comment above.
+        category: { type: "string" },
+        latitude: { type: "number", nullable: true },
+        longitude: { type: "number", nullable: true },
         travelMilesFromOrigin: { type: "number", nullable: true },
         travelTimeFromOrigin: { type: "string", nullable: true },
       },
-      required: ["kind", "category", ...BASE_REQUIRED.filter((k) => k !== "category")],
+      required: ["title", "location", "notes", "category"],
     },
   };
-  if (floor > 0) {
-    itemsSchema.minItems = floor;
-  }
 
   const properties = {
     intent: { type: "string", enum: RECOMMENDATION_INTENTS },
@@ -681,11 +726,18 @@ Each item is a PLACE YOU TRAVEL TO, not a restaurant or a single building.
 Good: "Mendocino, CA", "Shenandoah National Park, VA", "Galena, IL".
 Bad: a cafe, a hotel, a museum, or ten venues all inside one city.
 Every item must be a DIFFERENT destination — never two entries in the same town.
-Use title = the destination name, subtitle = a 3–6 word hook ("coastal cliffs and wineries"),
-notes = one short sentence on why it's worth the drive and what it's known for.
+Use title = the destination name, notes = one short sentence on why it's worth the trip and what it's known for.
 Set category to "other" for towns/regions, or park/beach/viewpoint/attraction when the destination IS that feature.
 `
       : "";
+  const preferenceRules = plan?.preferenceCues?.length
+    ? `
+## Preferences (HARD)
+The user did not name a city. They asked for: ${plan.preferenceCues.join(", ")}.
+Every pick must honor that cue. Do not drop it, and do not ask them to name a place.
+${plan.seasonHint ? `Season to assume: ${plan.seasonHint}. Choose places that are a good match then.` : ""}
+`
+    : "";
 
   const seasonRules = `
 ## Dates and season
@@ -720,7 +772,7 @@ stay, every item is a stay. If they asked where to go, every item is a destinati
 Do not mix in other kinds "for completeness".
 
 ${buildGeoAnchorInstructions(plan)}
-${destinationRules}${seasonRules}
+${destinationRules}${preferenceRules}${seasonRules}
 ## Count (HARD)
 Return exactly ${count} items unless clarificationNeeded=true (then items=[]).
 Each must be real, specific, and named — never a category, a vague area, or a tip.
@@ -783,15 +835,16 @@ Fill the stay for the trip length (use dates or unscheduledDaysCount; default 3�
 The items array IS the day-by-day plan the user will see as Day 1, Day 2, … — every day must stand on its own as a day someone could actually follow.
 Density by trip length D:
 - D ≤ 5: a FULL day on every dayIndex — a morning stop, lunch, 1–2 afternoon stops, and dinner (4–6 timed stops per day).
-- D 6–9: 2–3 timed stops per day (one meal + one or two highlights).
-- D ≥ 10: 1–2 timed stops per day; keep notes very short so everything fits.
+- D 6–9: 3–4 timed stops per day (a morning stop, lunch, an afternoon highlight, dinner).
+- D ≥ 10: 3 timed stops per day (lunch, one highlight, dinner — add a morning stop when it fits); keep notes very short.
+- The trip length D is EXACT. "10 days" means dayIndex 0…9 all filled, never 9 or 11. Plan Trip is ALWAYS a day-by-day itinerary, never a list of picks.
 Always:
 - 1 primary hotel (or 1 per city if multi-city) — dayIndex 0, dayLabel "Day 1"
 - Vary cuisine and neighborhood across meals; no two meals at the same place
 - 1 flight item if flights are implied; else skip
 - 1 solid packing checklist (8–12 lines in checklistItemsText) — dayIndex 0
 - 2–4 reminders (visa/passport, reservations, transit passes, etc.) — dayIndex 0
-Never stop at 1–3 filler highlights. On long trips (10+ days) keep it to 1–2 stops a day so the items array still fits in one response.
+Never stop at 1–3 filler highlights. On long trips keep notes very short so the items array still fits in one response, but every day still gets its own timed stops.
 HARD FLOOR: items.length must be ≥ 8 for any 2+ day trip (hotel + checklist + reminders + real venue highlights). A single hotel is NEVER a valid full_itinerary.
 CRITICAL timing: every venue activity (meals + attractions) MUST set both startTime and endTime as HH:mm, sequenced morning→night on that day with no overlaps. Hotel / checklist / reminder items may leave times null.
 Keep notes to one short sentence so the full items array fits in one response.
@@ -1114,6 +1167,9 @@ function hasTripSpan(text) {
   const raw = safeString(text);
   if (!raw) return false;
   if (/\b(?:\d{1,2}|few|couple(?:\s+of)?)\s*-?\s*days?\b/i.test(raw)) return true;
+  // "ten days", "10 nights", "two weeks", "a fortnight" (see lib/tripIntent.js).
+  if (["digits", "words", "nights"].includes(inferDays(raw).source)) return true;
+  if (/\bfortnight\b|\b(?:two|three|four|five|six|\d{1,2})\s+weeks?\b/i.test(raw)) return true;
   // "week" is a whole word, so "weekend" does not match.
   if (/\b(?:a|an|one|\d{1,2})\s+weeks?\b/i.test(raw)) return true;
   if (/\bweeks?\s+in\b/i.test(raw)) return true;
@@ -1221,7 +1277,7 @@ function detectDeliverable(text) {
  * 1. geoScope — is a destination named, or is this a search around a point?
  * 2. deliverable — a full itinerary, or just one kind of recommendation?
  */
-function resolveAskPlan({ mode, text, tripContext, origin }) {
+function resolveAskPlan({ mode, text, tripContext, origin, answers = null }) {
   const raw = safeString(text);
   const radius = parseTravelRadius(raw);
   // Internal refill prompts state their intent outright ("Intent=full_itinerary").
@@ -1290,12 +1346,45 @@ function resolveAskPlan({ mode, text, tripContext, origin }) {
     deliverable = DELIVERABLES.DESTINATIONS;
   }
 
+  // A continent plus a duration is a set of places, not one city's itinerary.
+  // A named city inside that continent stays an itinerary. A refill that
+  // declares Intent=full_itinerary is never reclassified.
+  if (
+    deliverable === DELIVERABLES.FULL_ITINERARY &&
+    continentOnlyAsk(raw) &&
+    declaredIntent !== "full_itinerary"
+  ) {
+    deliverable = DELIVERABLES.DESTINATIONS;
+  }
+
+  // "Somewhere warm" / "somewhere to ski" names a preference, not a city.
+  // Asking "where?" drops the cue. Return destination ideas that honor it.
+  // A refill that declares Intent=full_itinerary is never reclassified.
+  const preference = openDestinationIdeas({
+    text: raw,
+    answers,
+    contextDestination: tripContext?.destination,
+  });
+  const openPreference = preference.open && declaredIntent !== "full_itinerary" && geoScope !== "origin_radius";
+  if (openPreference && deliverable === DELIVERABLES.FULL_ITINERARY) {
+    deliverable = DELIVERABLES.DESTINATIONS;
+  }
+  const preferenceCues = openPreference || deliverable === DELIVERABLES.DESTINATIONS
+    ? preference.cues
+    : [];
+  const seasonHint =
+    preferenceCues.length && isAmbiguousHoliday(raw) && !answers?.holiday
+      ? "late December"
+      : null;
+
   const isRecommendation = RECOMMENDATION_DELIVERABLES.has(deliverable);
 
   return {
     geoScope,
     deliverable,
     isRecommendation,
+    preferenceCues,
+    seasonHint,
     radius,
     // Only measure against the origin when the radius is actually relative to
     // it; "within 30 miles of Chicago" must not be checked against the device.
@@ -1356,6 +1445,14 @@ function enforceRecommendationAsk(text, plan, count) {
           ? `Every pick must be within about ${plan.radius.miles} miles of ${label}.`
           : `Anchor every pick near ${label}.`
     );
+  }
+  if (plan?.preferenceCues?.length) {
+    lines.push(
+      `Honor these preferences on every pick: ${plan.preferenceCues.join(", ")}. Do not drop them.`
+    );
+  }
+  if (plan?.seasonHint) {
+    lines.push(`The dates were not exact. Assume ${plan.seasonHint} when judging weather and what is open.`);
   }
   lines.push("Include latitude and longitude on every item.");
   return lines.join("\n");
@@ -1516,38 +1613,43 @@ function parseDayIndexFromLabel(label) {
   return Number.isInteger(n) && n >= 1 ? n - 1 : null;
 }
 
-/** Infer trip length from user text like "5 day trip" / "weekend". */
+/**
+ * Infer trip length from user text: "5 day trip", "ten days", "10 nights",
+ * "2 weeks", "a fortnight", "weekend". See lib/tripIntent.js.
+ */
 function inferTripDayCountFromText(text) {
-  const raw = safeString(text);
-  if (!raw) return null;
-  const patterns = [
-    /\b(\d{1,2})\s*-?\s*days?\b/i,
-    /\b(\d{1,2})\s+day\s+trip\b/i,
-    /\bplan\s+a\s+(\d{1,2})\s+day\b/i,
-    /\bfor\s+(\d{1,2})\s+days?\b/i,
-  ];
-  for (const re of patterns) {
-    const m = raw.match(re);
-    if (m) {
-      const n = parseInt(m[1], 10);
-      if (n >= 1 && n <= 30) return n;
-    }
-  }
-  if (/\bweekend\b/i.test(raw)) return 3;
-  if (/\bweek\b/i.test(raw) && !/\bweekend\b/i.test(raw)) return 7;
-  return null;
+  return inferDays(safeString(text)).days;
 }
 
-/** How many timed stops each day should get, by trip length. */
-function stopsPerDayGuide(days) {
+/**
+ * How many timed stops each day should get, by trip length. Every length is a
+ * real day-by-day plan: long trips get fewer stops, never a one-highlight day.
+ */
+function stopsPerDayGuide(days, pace = "balanced") {
   const d = Number(days) || 0;
+  if (pace === "relaxed") {
+    return "an easy day on every dayIndex: one morning or midday sight, lunch and dinner (3 timed stops per day, long gaps between them)";
+  }
   if (d <= 5) return "a full day on every dayIndex: a morning stop, lunch, 1–2 afternoon stops and dinner (4–6 timed stops per day)";
-  if (d <= 9) return "2–3 timed stops on every dayIndex (one meal plus one or two highlights)";
-  return "1–2 timed stops on most dayIndexes (keep notes very short)";
+  if (d <= 9) return "3–4 timed stops on every dayIndex (a morning stop, lunch, an afternoon highlight and dinner)";
+  return "3 timed stops on every dayIndex (lunch, one highlight, dinner; add a morning stop when it fits). Keep notes very short";
 }
 
 /** Append hard day-count + spread + item-count requirements for create_trip. */
-function enforceCreateTripDays(text, referenceDate = new Date(), extractedDates = null) {
+function scheduleAskLine(intent) {
+  const schedule = intent?.schedule;
+  if (!schedule) return "";
+  const bits = [];
+  if (schedule.window === "evenings") {
+    bits.push("HARD SCHEDULE: evenings only. Every activity starts at 17:00 or later. No morning or afternoon sights. No lunch.");
+  } else if (schedule.window === "daytime") {
+    bits.push("HARD SCHEDULE: business hours only. Every activity is between 09:00 and 17:00. No evening sights.");
+  }
+  if (schedule.nightlife) bits.push("Include a nightlife stop (category nightlife) on each full day.");
+  return bits.length ? `${bits.join(" ")} ` : "";
+}
+
+function enforceCreateTripDays(text, referenceDate = new Date(), extractedDates = null, intent = null) {
   const raw = safeString(text).trim();
   if (!raw) return raw;
   const todayISO = toISODateOnly(referenceDate);
@@ -1585,12 +1687,21 @@ function enforceCreateTripDays(text, referenceDate = new Date(), extractedDates 
   return (
     `${raw}\n\n` +
     datesLine +
-    ` This is a ${days}-day trip. Intent = full_itinerary. ` +
+    ` This is a ${days}-day trip (EXACTLY ${days} days: dayIndex 0 to ${days - 1}, no more, no fewer). Intent = full_itinerary. ` +
+    (extractedDates?.assumed
+      ? `The user named ${extractedDates.holiday || "a holiday"} but no dates, so these dates are assumed. `
+      : "") +
+    (intent?.travelers ? `Travelers: ${intent.travelers}. ` : "") +
+    (intent?.pace && intent.pace !== "balanced" ? `Pace: ${intent.pace}. ` : "") +
+    scheduleAskLine(intent) +
+    (intent?.holidayPhrase
+      ? `The user named a holiday (${intent.holidayPhrase}) but not its dates. Set trip.isDatesSet=true and startDate/endDate to that holiday's next occurrence, spanning the requested length. If you cannot tell the dates, leave isDatesSet false. `
+      : "") +
     (extractedDates
       ? ""
       : `Set trip.isDatesSet=true with YYYY-MM-DD dates when the user gave calendar dates; otherwise unscheduledDaysCount=${days}. `) +
     stayLine +
-    ` Return AT LEAST ${minItems} items: 1 hotel, ${stopsPerDayGuide(days)} for dayIndex 0 to ${days - 1}, ` +
+    ` Return AT LEAST ${minItems} items: 1 hotel, ${stopsPerDayGuide(days, intent?.pace)} for dayIndex 0 to ${days - 1}, ` +
     `1 packing checklist, and 1–2 reminders. Interests in the ask shape which places you pick, not the shape of the day. ` +
     `Each day-scoped activity must include dayIndex and dayLabel ("Day 1"…"Day ${days}"), startTime, and endTime (HH:mm). ` +
     `Do not place all sightseeing/meals on dayIndex 0. ` +
@@ -1998,8 +2109,12 @@ function redistributeCreateTripItems(items, dayCount) {
 
   const isHotel = (item) =>
     item.kind === "activity" && safeString(item.category).toLowerCase() === "hotel";
+  const isTransport = (item) =>
+    item.kind === "flight" ||
+    /^(?:train|bus|drive|flight|ferry|travel)\s+to\b/i.test(safeString(item.title)) ||
+    (item.kind === "activity" && safeString(item.category).toLowerCase() === "transport");
   const isDayScoped = (item) =>
-    item.kind === "activity" && !isHotel(item);
+    item.kind === "activity" && !isHotel(item) && !isTransport(item);
 
   const dayScoped = items.filter(isDayScoped);
   if (dayScoped.length === 0) return items;
@@ -2015,10 +2130,24 @@ function redistributeCreateTripItems(items, dayCount) {
   if (!needsRedistribute) return items;
 
   let slot = 0;
+  const hotelCount = items.filter(isHotel).length;
   for (const item of items) {
-    if (item.kind === "checklist" || item.kind === "reminder" || isHotel(item)) {
+    if (item.kind === "checklist" || item.kind === "reminder") {
       item.dayIndex = 0;
       item.dayLabel = "Day 1";
+      continue;
+    }
+    // One hotel stays on day 0. A hotel per city keeps the day the span starts on.
+    if (isHotel(item)) {
+      if (hotelCount <= 1 || item.dayIndex == null) {
+        item.dayIndex = 0;
+        item.dayLabel = "Day 1";
+      }
+      continue;
+    }
+    if (isTransport(item)) {
+      if (item.dayIndex == null) item.dayIndex = 0;
+      item.dayLabel = `Day ${item.dayIndex + 1}`;
       continue;
     }
     if (!isDayScoped(item)) {
@@ -2055,6 +2184,8 @@ function sanitizeItem(item, mode) {
     dayIndex = parseDayIndexFromLabel(item.dayLabel);
   }
 
+  const rawCategory = safeString(item.category).toLowerCase();
+  const cleanedTitle = cleanMixedScriptTitle(safeString(item.title));
   const clean = {
     id: typeof item.id === "string" && item.id.length > 0 ? item.id : cryptoRandomId(),
     kind,
@@ -2062,7 +2193,7 @@ function sanitizeItem(item, mode) {
     dayID: null,
     dayIndex,
     dayLabel: safeString(item.dayLabel),
-    title: safeString(item.title),
+    title: cleanedTitle || (kind === "checklist" || kind === "reminder" || kind === "flight" ? safeString(item.title) : ""),
     subtitle: safeString(item.subtitle),
     location: safeString(item.location),
     notes: safeString(item.notes),
@@ -2071,6 +2202,8 @@ function sanitizeItem(item, mode) {
     checklistItemsText: safeString(item.checklistItemsText),
     flightFromCode: safeString(item.flightFromCode),
     flightToCode: safeString(item.flightToCode),
+    // Used only to drop a same-day sub-site. Stripped before the response.
+    parentSite: safeString(item.parentSite),
     flightNumber: safeString(item.flightNumber),
     confidence: typeof item.confidence === "number" ? item.confidence : 0.5,
     sourceSnippet: safeString(item.sourceSnippet),
@@ -2101,14 +2234,29 @@ function sanitizeItem(item, mode) {
     clean.travelTimeFromOrigin = safeString(item.travelTimeFromOrigin);
   }
 
-  // Venue-like activities should keep a category for UI sectioning.
+  // The compact create_trip schema omits constant fields; restore what the app reads.
+  if (mode === "create_trip") {
+    if (clean.dayIndex != null && !clean.dayLabel) clean.dayLabel = `Day ${clean.dayIndex + 1}`;
+    if (typeof item.confidence !== "number") clean.confidence = 0.8;
+  }
+
+  // PlaceType has no transport. Ground legs use category "other" (map-pin).
+  // A legacy "transport" category is kept so it is not coerced to attraction.
   if (
+    (mode === "create_trip" || mode === "plan_day") &&
+    clean.kind === "activity" &&
+    rawCategory === "transport"
+  ) {
+    clean.category = "transport";
+  } else if (
     (mode === "create_trip" || mode === "plan_day") &&
     clean.kind === "activity" &&
     !clean.category
   ) {
     clean.category = "attraction";
   }
+
+  if ((clean.kind === "activity" || clean.kind === "place") && !clean.title.trim()) return null;
 
   return clean;
 }
@@ -2323,11 +2471,19 @@ export default async function handler(req, res) {
     // whether they want a planned trip or just a list of picks. The requested
     // mode reflects which sheet was opened, which is not always the real ask.
     const origin = resolveOrigin(body, tripContext);
+    // body.requireItinerary is accepted for older clients and ignored for routing.
+    // Intent wins: "where should we go" stays destination ideas, a food or stays
+    // list stays that list, and a trip that names a destination is an itinerary
+    // with or without the flag. A no-destination ask with a preference cue
+    // ("somewhere warm") is ideas too — even when a day count is attached.
+    const clarificationAnswersEarly =
+      mode === "create_trip" ? readClarificationAnswers(body?.clarificationAnswers) : null;
     const askPlan = resolveAskPlan({
       mode,
       text: askText,
       tripContext,
       origin,
+      answers: clarificationAnswersEarly,
     });
     const isRecommendation = askPlan.isRecommendation;
     // Only create_trip needs rerouting: it is the mode that turns a discovery ask
@@ -2444,10 +2600,64 @@ export default async function handler(req, res) {
       });
     }
 
-    const extractedDates =
+    // What the user literally asked for (length, dates or holiday, pace), read once
+    // from their own words. A specific holiday becomes an assumed window. A generic
+    // "the holidays", a plan with no destination, or a day count that disagrees
+    // with explicit dates is a clarify response — we do not guess.
+    // Discovery ("where should we go") is not a plan, so it is not asked to clarify.
+    const clarificationAnswers = clarificationAnswersEarly;
+    const explicitRange =
       mode === "create_trip" && !usesRecommendationPrompt
-        ? extractTripDateRangeFromText(rawUserText, referenceDate)
+        ? extractTripDateRangeFromText(askText, referenceDate)
         : null;
+    const tripIntent =
+      mode === "create_trip" && !usesRecommendationPrompt
+        ? extractTripIntent(askText, referenceDate, explicitRange, clarificationAnswers)
+        : null;
+    const destination =
+      tripIntent
+        ? resolvedDestination(askText, clarificationAnswers, tripContext?.destination)
+        : null;
+    // The App Store client does not send requireItinerary and cannot decode
+    // {mode:'clarify', questions}. It already renders the origin-missing shape.
+    // A request that includes the field (true or false) keeps the questions shape.
+    const sendClarify = (questions, partialIntent) => {
+      if (body?.requireItinerary != null) {
+        return res.status(200).json({ mode: "clarify", questions, partialIntent });
+      }
+      return res.status(200).json({
+        intent: "clarification_needed",
+        clarificationNeeded: true,
+        clarificationPrompt: questions[0]?.prompt || "",
+        items: [],
+        ...(mode === "create_trip" ? { trip: null, alternatives: [] } : {}),
+        routing: describeRouting(askPlan, mode, resolvedMode),
+      });
+    };
+    if (tripIntent) {
+      const questions = buildClarification({ intent: tripIntent, destination, text: askText });
+      if (questions.length) {
+        console.log(
+          JSON.stringify({
+            event: "clarify",
+            ids: questions.map((q) => q.id),
+            rawPreview: askText.slice(0, 180),
+          })
+        );
+        return sendClarify(questions, partialIntentView(tripIntent, destination));
+      }
+    }
+    const extractedDates =
+      tripIntent?.startDate && tripIntent?.endDate
+        ? {
+            startDate: tripIntent.startDate,
+            endDate: tripIntent.endDate,
+            source: tripIntent.datesSource,
+            assumed: tripIntent.datesAssumed,
+            holiday: tripIntent.holiday,
+          }
+        : explicitRange;
+    const plannedAsk = `${askText}${clarificationPromptNote(clarificationAnswers)}`;
 
     // Recommendation asks must never get itinerary-shaped prose appended —
     // that is what turned "find cool spots" into a packed day-by-day plan.
@@ -2457,7 +2667,7 @@ export default async function handler(req, res) {
     const text = usesRecommendationPrompt
       ? enforceRecommendationAsk(askText, askPlan, recommendationCount)
       : mode === "create_trip"
-        ? enforceCreateTripDays(rawUserText, referenceDate, extractedDates)
+        ? enforceCreateTripDays(plannedAsk, referenceDate, extractedDates, tripIntent)
         : enforceItemCount(rawUserText, mode, askPlan);
 
     // Structural item floors (schema minItems), not just prose.
@@ -2496,7 +2706,7 @@ export default async function handler(req, res) {
       : mode === "place_finder"
         ? buildPlaceFinderSchema(placeFinderMinItems)
         : mode === "create_trip"
-          ? buildCreateTripSchema(createTripMinItems)
+          ? buildCompactCreateTripSchema(createTripMinItems)
           : buildPlanDaySchema(planDayMinItems);
 
     const outputRequirements = usesRecommendationPrompt
@@ -2592,6 +2802,7 @@ export default async function handler(req, res) {
           event: "create_trip_request",
           createTripMinItems,
           extractedDates,
+          tripIntent,
           rawPreview: rawUserText.slice(0, 180),
         })
       );
@@ -2631,7 +2842,10 @@ export default async function handler(req, res) {
             ? 0.7
             : 0.5;
       const schema = options.responseSchema || responseSchema;
-      const thinkingLevel = resolveThinkingLevel(resolvedMode, model);
+      const thinkingLevel =
+        options.thinkingLevel && /^gemini-(3|4)/.test(model)
+          ? options.thinkingLevel
+          : resolveThinkingLevel(resolvedMode, model);
       const callBudget = Math.min(GEMINI_CALL_TIMEOUT_MS, remainingMs());
       if (callBudget < 5_000) {
         return { ok: false, status: 504, error: "AI request timed out", timedOut: true };
@@ -2645,7 +2859,7 @@ export default async function handler(req, res) {
         signal: AbortSignal.timeout(callBudget),
         body: JSON.stringify({
           systemInstruction: {
-            parts: [{ text: systemInstruction }],
+            parts: [{ text: options.systemInstruction || systemInstruction }],
           },
           contents: [
             {
@@ -2656,7 +2870,8 @@ export default async function handler(req, res) {
           generationConfig: {
             temperature,
             maxOutputTokens:
-              resolvedMode === "create_trip" ? 32768 : 8192,
+              options.maxOutputTokens ||
+              (resolvedMode === "create_trip" ? 16384 : 8192),
             responseMimeType: "application/json",
             responseSchema: schema,
             ...(thinkingLevel ? { thinkingConfig: { thinkingLevel } } : {}),
@@ -2720,6 +2935,7 @@ export default async function handler(req, res) {
         JSON.stringify({
           event: "gemini_create_trip_attempt",
           mode,
+          label: options.label ?? "single",
           finishReason,
           blockReason,
           ok: Boolean(parsed && typeof parsed === "object"),
@@ -2777,7 +2993,59 @@ export default async function handler(req, res) {
       return { ok: true, result: parsed, finishReason, usage: geminiJSON?.usageMetadata || null };
     }
 
-    let firstCall = await callGemini(userMessage);
+    // Long trips: skeleton + parallel day chunks (lib/createTripPipeline.js). Short
+    // trips and any chunked failure use the single compact call below.
+    const stopsGuide = stopsPerDayGuide(tripIntent?.days ?? 0, tripIntent?.pace);
+    const chunkSystem = buildDayChunkSystemPrompt({
+      humanDayRules: HUMAN_DAY_RULES,
+      categories: PLACE_FINDER_CATEGORIES,
+    });
+    let firstCall = null;
+    const chunkDayCount =
+      mode === "create_trip" && !usesRecommendationPrompt ? tripIntent?.days ?? null : null;
+    if (chunkDayCount && chunkDayCount >= CHUNK_MIN_DAYS && chunkDayCount <= 30) {
+      try {
+        const namedStay = extractNamedStay(rawUserText);
+        const chunkBase = {
+          ...userMessage,
+          text:
+            `${plannedAsk}\n\nThis is a ${chunkDayCount}-day trip (exactly ${chunkDayCount} days). ` +
+            (extractedDates
+              ? `HARD DATES: isDatesSet=true, startDate="${extractedDates.startDate}", endDate="${extractedDates.endDate}", unscheduledDaysCount=0.`
+              : `Today is ${toISODateOnly(referenceDate)}. isDatesSet=false, unscheduledDaysCount=${chunkDayCount}.`) +
+            (namedStay ? ` USER-SPECIFIED STAY (HARD): the hotel is exactly "${namedStay}".` : "") +
+            (tripIntent?.travelers ? ` Travelers: ${tripIntent.travelers}.` : "") +
+            (tripIntent?.pace !== "balanced" ? ` Pace: ${tripIntent.pace}.` : ""),
+        };
+        const chunked = await runChunkedCreateTrip({
+          callGemini,
+          userMessage: chunkBase,
+          dayCount: chunkDayCount,
+          pace: tripIntent?.pace,
+          travelers: tripIntent?.travelers,
+          stopsGuide,
+          skeletonSystem: buildSkeletonSystemPrompt({
+            dayCount: chunkDayCount,
+            pace: tripIntent?.pace,
+            holidayPhrase: tripIntent?.holidayPhrase || "",
+            roadTrip: asksForRoadTrip(plannedAsk),
+          }),
+          chunkSystem,
+          ask: plannedAsk,
+          namedStay,
+          modeHint: modeFromAsk(plannedAsk),
+          roadTrip: asksForRoadTrip(plannedAsk),
+          schedule: tripIntent?.schedule || null,
+          acceptHolidayDates: Boolean(tripIntent?.holidayPhrase),
+          hasBudget: () => remainingMs() >= 12_000,
+          log: (e) => console.log(JSON.stringify(e)),
+        });
+        if (chunked.ok) firstCall = chunked;
+      } catch (err) {
+        console.error(JSON.stringify({ event: "chunked_create_trip_error", error: String(err?.message || err) }));
+      }
+    }
+    if (!firstCall) firstCall = await callGemini(userMessage);
     // Gemini rejects oversized structured schemas with HTTP 400 in under a second
     // (surfaces as an error toast on 6+ day create_trip prompts). Retry without minItems.
     // Gemini rejects this object schema outright once `required` and `minItems`
@@ -3138,8 +3406,17 @@ export default async function handler(req, res) {
         trip = applyExtractedDatesToTrip(trip, extractedDates);
       }
       trip = normalizeCreateTripDates(trip, referenceDate);
-      const inferredDays = inferTripDayCountFromText(rawUserText);
-      if (
+      const inferredDays = tripIntent?.days ?? inferTripDayCountFromText(rawUserText);
+      // The requested length is exact. The model sometimes returns dates that span
+      // N+1 days (or N-1) for "N days"; trim/extend them to the asked length. Dates
+      // the user typed are never touched.
+      if (tripIntent?.days && tripIntent.days >= 2) {
+        if (trip.isDatesSet) {
+          repairTripDates(trip, tripIntent);
+        } else {
+          trip.unscheduledDaysCount = tripIntent.days;
+        }
+      } else if (
         inferredDays &&
         inferredDays >= 2 &&
         !trip.isDatesSet &&
@@ -3155,10 +3432,73 @@ export default async function handler(req, res) {
           )
         : [];
       cleanedItems = applyNamedStayToItems(cleanedItems, extractNamedStay(rawUserText), trip);
+      // Same venue written by two parallel chunks (or twice in one call) is dropped
+      // here. The refill below replaces the stop the duplicate took with it.
+      const deduped = dedupeStops(cleanedItems);
+      cleanedItems = dropExtraLunches(dropExtraDinners(deduped.items));
+      cleanedItems = dropStrayHotels(cleanedItems, firstCall?.dayPlans || null, dayCount);
+      cleanedItems = addDayTripTravel(cleanedItems, firstCall?.dayPlans || null, {
+        modeHint: modeFromAsk(plannedAsk),
+      });
+      cleanedItems = applyScheduleConstraints(cleanedItems, tripIntent?.schedule);
+      let validation = tripIntent
+        ? validateAgainstIntent(cleanedItems, tripIntent, dayCount)
+        : null;
+      const shortDays = validation
+        ? [...new Set([...validation.emptyDays, ...validation.thinDays, ...(validation.mealDays || [])])].sort((a, b) => a - b)
+        : [];
+      // One parallel batch for days that are empty, under the stop minimum, or
+      // missing a meal on a full day. A missing lunch on the first or last day
+      // is not sent back to the model. A middle day that changes city is a full day.
+      if (shortDays.length > 0 && remainingMs() >= 12_000) {
+        try {
+          const hotelTitle = cleanedItems.find(
+            (i) => i.kind === "activity" && safeString(i.category).toLowerCase() === "hotel"
+          )?.title;
+          const filled = await fillDays({
+            callGemini,
+            userMessage: { ...userMessage, text: plannedAsk },
+            trip,
+            hotelTitle,
+            emptyDays: shortDays,
+            dayCount,
+            stopsGuide,
+            pace: tripIntent.pace,
+            travelers: tripIntent.travelers,
+            chunkSystem,
+            ask: plannedAsk,
+            avoidTitles: cleanedItems.map((i) => i.title),
+            dayPlans: firstCall?.dayPlans || null,
+            schedule: tripIntent?.schedule || null,
+          });
+          const extra = filled.map((item) => sanitizeItem(item, "create_trip")).filter(Boolean);
+          console.log(
+            JSON.stringify({ event: "short_days_filled", shortDays, added: extra.length })
+          );
+          if (extra.length) {
+            cleanedItems = dropExtraLunches(dropExtraDinners(dedupeStops([...cleanedItems, ...extra]).items));
+            cleanedItems = dropStrayHotels(cleanedItems, firstCall?.dayPlans || null, dayCount);
+            cleanedItems = applyScheduleConstraints(cleanedItems, tripIntent?.schedule);
+            validation = validateAgainstIntent(cleanedItems, tripIntent, dayCount);
+          }
+        } catch (err) {
+          console.error(JSON.stringify({ event: "fill_days_error", error: String(err?.message || err) }));
+        }
+      }
+      if (validation && !validation.ok) {
+        console.warn(
+          JSON.stringify({ event: "intent_validation_failed", dayCount, issues: validation.issues })
+        );
+      }
       const untimedBeforeLayout = countUntimedStops(cleanedItems);
+      // A flight is not on the stop timeline, so move that day's stops past
+      // the leg before layout. Ground legs are activities and layout pushes
+      // overlaps, but the same shift keeps both kinds consistent.
+      cleanedItems = shiftStopsAfterTravel(cleanedItems);
       // Deterministic pass: each day morning → night, no overlaps, no
       // "start your day" stop at 8:45 PM.
       cleanedItems = layoutItinerary(cleanedItems);
+      for (const item of cleanedItems) delete item.parentSite;
       console.log(
         JSON.stringify({
           event: "itinerary_layout",
@@ -3177,6 +3517,22 @@ export default async function handler(req, res) {
         alternatives: [],
         items: cleanedItems,
         routing,
+        // What was understood from the ask, so the app can show "Dec 22 – 31
+        // (assumed)" and skip its own refills when the plan already satisfies it.
+        tripIntent: tripIntent
+          ? {
+              days: dayCount,
+              startDate: trip.isDatesSet ? trip.startDate : null,
+              endDate: trip.isDatesSet ? trip.endDate : null,
+              datesAssumed: Boolean(trip.isDatesSet && tripIntent.datesAssumed),
+              holiday: tripIntent.holiday,
+              pace: tripIntent.pace,
+              travelers: tripIntent.travelers,
+              interests: tripIntent.interests,
+              satisfied: validation ? validation.ok : true,
+              issues: validation?.issues ?? [],
+            }
+          : undefined,
       });
     }
 
