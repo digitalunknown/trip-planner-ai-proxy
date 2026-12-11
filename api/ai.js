@@ -2168,6 +2168,8 @@ function sanitizeItem(item, mode) {
     checklistItemsText: safeString(item.checklistItemsText),
     flightFromCode: safeString(item.flightFromCode),
     flightToCode: safeString(item.flightToCode),
+    // Used only to drop a same-day sub-site. Stripped before the response.
+    parentSite: safeString(item.parentSite),
     flightNumber: safeString(item.flightNumber),
     confidence: typeof item.confidence === "number" ? item.confidence : 0.5,
     sourceSnippet: safeString(item.sourceSnippet),
@@ -3434,6 +3436,7 @@ export default async function handler(req, res) {
       // Deterministic pass: each day morning → night, no overlaps, no
       // "start your day" stop at 8:45 PM.
       cleanedItems = layoutItinerary(cleanedItems);
+      for (const item of cleanedItems) delete item.parentSite;
       console.log(
         JSON.stringify({
           event: "itinerary_layout",
